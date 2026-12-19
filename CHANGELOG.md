@@ -2,6 +2,18 @@
 
 All notable changes to PARALLAX (`parallax-align`). Benchmarks for the current release are in the [README](README.md).
 
+## v0.10.1 (2026-12-19)
+
+- Masked `<eos>` and `<pad>` tokens in `head_3di` Conv1d for batch-size invariance (`11 -> 0 / 3,148` GPU flips; #5, @birnayt).
+- Preserved exact `E = 0.0` hits in nominal and Layer-2 cascade while keeping `v0.10.0` per-pair Bonferroni areas (#6, @birnayt).
+- Included window length in Layer-3 reverse-null grouping key `(qi, ti, canon_off, win_len)` (#7, @birnayt).
+- Fingerprinted `tblastx` `subject_db` cache against sequence, genetic code, and model changes with atomic metadata replacement (#8, @birnayt).
+- Used 2-strand subject count (`2 * n_subj_seqs`) and `sl / 3.0` in `tblastn` `pair_edge_corrected_area` calls (#9, @birnayt).
+- Aligned `fsw3_dual_fp32_scalar_cpp` short-query guard (`Lq < qs_step`) with SIMD/CUDA/Numba kernels (#10, @birnayt).
+- Applied `--threads` limit before native imports and validated positive thread count (#11, @birnayt).
+- Capped CPU worker sharding in `FastESM3DiRunner` by `OMP_NUM_THREADS` (#12, @birnayt).
+- Updated `.github/workflows/ci.yml` to run all tests under `tests/`.
+
 ## v0.10.0 (2026-12-18)
 
 - **3.0× faster end-to-end on 571k Swiss-Prot (1× H100 GPU + 32 CPU threads):** 73.8 → 222.6 q/s (135.5 → 44.9 s). Stage breakdown: E-value + CUDA traceback 60.6 → 6.8 s (8.9× via single-kernel O(sqrt(Lt)) Griewank-checkpointed traceback, deduplicated Bartlett tau, and factorized Yu–Altschul MGF), prefilter 40.0 → 15.2 s (2.6× via packed `uint32` targets and L2-resident multi-CTA batching), DP 21.8 → 9.2 s (2.4× via shared-memory/warp-shuffle tables and a 1024-thread CTA kernel for targets > 4,096 AA), encoding 11.8 → 11.6 s. Blind-3 *S. pombe* drops 74.3 → 18.4 s (4.0×); Blind-4 viral drops 48.9 → 9.6 s (5.1×).
