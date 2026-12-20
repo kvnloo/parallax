@@ -22,6 +22,13 @@ pip install parallax-align
 
 ---
 
+
+## Known issues (0.10.1)
+
+- **Target-database order dependence:** Query-order shuffle (`pair_jaccard` = 1.0, 0 of 780 drift) and query-side GPU padding (`pair_jaccard` = 1.0, 0 of 204 drift) are exact, but shuffling 5,000 CATH40 target sequences flips 5 hits at E <= 1e-3 (`pair_jaccard` = 0.993622) and drifts bitscores/E-values on 13 of 779 shared pairs (up to 1.5 bits, 0.468 log10 E-value).
+- **Anti-conservative E-values on reversed targets (role-swap null):** Forward nulls against decoy-free CATH40 (34,353 targets) and 558k Swiss-Prot (`0/500`) stay conservative (`dinuc` 0/2,000, `lowcomp` 0/1,000, reversed `blastp` 0/2,000, reversed `blastx` 2/2,000 at E <= 1e-3). However, with 1,000 real CATH40 queries against 2,000 reversed Swiss-Prot targets at E <= 0.1, `blastp` calls **202 of 1,000** (20.2%, 2.12× nominal 9.52%; CUDA-native 205/1,000; 3/1,000 at 1e-3, 1/1,000 at 1e-5) vs. DIAMOND 26/1,000 (0/0) and MMseqs2 42/1,000 (1/0); `blastx` calls **143 of 1,000** at 1e-1 (3/1,000 at 1e-3, 1/1,000 at 1e-5) vs. DIAMOND 50/1,000 (0/0) and MMseqs2 152/1,000 (4/0).
+- **Stock PyPI wheel speed & CPU-vs-CUDA score drift:** The precompiled wheel from `pip install parallax-align` ships portable CPU DP without CUDA kernels; on H100 + 32 CPUs it timed out past 25 minutes (1,509.6 s) on 2,317 *Sulfolobus* queries vs. 558,661 Swiss-Prot targets (200-query subset: 105.62 s = 1.89 q/s). To get the documented speed, run **`parallax build-native --cuda-arch auto`** (5.6× faster on 200q at 18.87 s; all 2,317 queries finish in 53.16 s = 43.6 q/s, including startup). On the 200-query subset, discovery rate is identical (139/200 = 0.6950), but stock CPU and CUDA-native scores differ on **21,267 of 21,581** shared pairs at E <= 1e-5 (98.5%, 62 hit flips, `pair_jaccard` = 0.997135, up to +3.2 bits higher on CUDA at identical alignment lengths, max |delta log10 E| = 0.973).
+
 ## Benchmarks at a Glance
 
 ![PARALLAX v0.10.0 Master Benchmarks](figures/fig_master_benchmarks_v010.png)
@@ -61,7 +68,7 @@ Precompiled binary wheels on PyPI ship a portable multi-core C++ shared library 
 ```bash
 pip install parallax-align
 
-# Optional: compile host AVX2/AVX-512 and CUDA sm_80/sm_90 kernels for maximum speed
+# Required for documented GPU/proteome-scale speed (PyPI wheels ship portable CPU DP without CUDA kernels; see Known issues):
 parallax build-native --cuda-arch auto
 ```
 
@@ -110,7 +117,7 @@ hits_tx = parallax.tblastx("queries.fna", "subjects.fna", out_tsv="hits_tx.tsv")
 
 1. **Single-Pass Structural–Evolutionary Encoding (`esm3di.py`):** A distilled 35M-parameter ESM-2 backbone (MIT weights, offline `EsmConfig`) predicts per-residue 20-state 3Di posteriors, Bayesian-marginalized 3Di log-odds profiles (`int8`, 1/16 nat), and evolutionary PSSM residuals (`0.5 * p_BLOSUM62 + 0.5 * p_ESM`) quantized into 2 B/res RVQ-4×16 codes. Unused PSSM heads are skipped during search.
 2. **Block-Sharded `mmap` v2 Index (`engine.py`, `quantize.py`):** Each block (default 250M AA) stores 5 B/res hot DP arrays (`t_aa`, `t_3di`, `t_rvq`, `t_bias`) plus optional 60 B/target PQ-60 embeddings, with zero persistent CSR storage on disk.
-3. **Transient DB-Scaled Seeding (`prefilter.py`, `fsw3_dual_cuda.cu`, `parallax_fast.cpp`):** Builds 4 spaced M11 + 2 3Di CSR tables transiently in parallel C++ with `uint32` positions under `n_aa / |Sigma|^w <= 256`. Hard-3Di prefiltering weights query residues by 0.58 × sqrt(q_conf) and runs the same 2-pass order-independent accumulator on GPU CUDA (packed `uint32` targets, L2-resident multi-CTA batching), C++, and Numba.
+3. **Transient DB-Scaled Seeding (`prefilter.py`, `fsw3_dual_cuda.cu`, `parallax_fast.cpp`):** Builds 4 spaced M11 + 2 3Di CSR tables transiently in parallel C++ with `uint32` positions under `n_aa / |Sigma|^w <= 256`. Hard-3Di prefiltering weights query residues by 0.58 × sqrt(q_conf) and runs the same 2-pass prefilter accumulator on GPU CUDA (note: query order is invariant, while full search output shows minor target-order dependence; see Known issues) (packed `uint32` targets, L2-resident multi-CTA batching), C++, and Numba.
 4. **Native Frameshift DP & Chaining (`dp.py`, `engine.py`):** Runs dual-channel Gotoh Smith-Waterman in `q_stride = 3` (`blastx`) or `q_stride = 1` (`blastp`) with constant 0.58 structural weight, Bayesian soft-3Di profiles, and separate `(go, ge, fs)` for evolutionary 3.8 / 0.55 / 3.8 and joint 2.4 / 0.35 / 2.4 channels. Saturated pairs rescore in exact `float32`; collinear hits chain via batched Griewank-checkpointed traceback.
 5. **Continuous 3-Layer Statistical Calibration (`evalue.py`):** Combines smooth per-target Bonferroni edge correction `N_db * L_eff(Q) * L_eff(T_i)`, variance-debiased per-window Bartlett autocorrelation `tau_LR`, ungated Yu–Altschul and top-1-3Di Product-MGF compositional adjustment, and reflected-window reverse-target null subtraction in a monotone two-stage cascade.
 
@@ -143,7 +150,28 @@ PARALLAX requires zero dataset-specific tuning knobs, while retaining the follow
 
 Every number below is read directly from the [benchmark results JSON](benchmarks/scorecard.json). Hardware tags are stated per column: PARALLAX v0.10.0 ran on 1× NVIDIA H100 80GB GPU + 32 CPU threads (AMD EPYC Zen 3, AVX2); DIAMOND, MMseqs2, and NCBI BLAST+ ran on 32 CPU threads; Foldseek-ProstT5 is reported for both 1× H100 GPU and 32 CPU threads.
 
-### 1. Remote Homology Sensitivity (SCOPe40 Dev & Blind-1 Held-Out Folds)
+
+### Independent Open Benchmark (v0.10.1, Audited)
+
+On 11 independent open datasets (`parallax-align==0.10.1` from PyPI; stock wheel on structural tasks, `parallax build-native --cuda-arch auto` on 558k Swiss-Prot tasks; tie tolerance 0.005):
+
+| Comparison | N | W / T / L | PARALLAX 0.10.1 | Incumbent | Mean Delta |
+|---|---:|---:|---:|---:|---:|
+| CATH40 (5 tasks) SF AUC1 vs. DIAMOND `--ultra` | 5 | 5/0/0 | 0.2558 | 0.1473 | +0.1085 |
+| CATH40 (5 tasks) SF AUC1 vs. MMseqs2 `-s 7.5` | 5 | 5/0/0 | 0.2558 | 0.1349 | +0.1209 |
+| CATH40 (5 tasks) SF AUC1 vs. NCBI BLAST+ | 5 | 5/0/0 | 0.2558 | 0.1459 | +0.1099 |
+| CATH40 (4 `blastx` tasks) SF AUC1 vs. DIAMOND `--ultra -F 15` | 4 | 4/0/0 | 0.2202 | 0.1464 | +0.0738 |
+| CATH40 (4 `blastx` tasks) F1@1e-3 vs. DIAMOND `--ultra -F 15` | 4 | 3/0/1 | 0.7206 | 0.6992 | +0.0215 |
+| CATH40 `blastp` SF AUC1 vs. Foldseek-ProstT5 GPU | 1 | 0/0/1 | 0.3980 | 0.5313 | −0.1333 |
+| Real unseen CDS (4 tasks, 558k Swiss-Prot) Disc@1e-5 vs. DIAMOND `-F 15` | 4 | 4/0/0 | 0.5657 | 0.5429 | +0.0227 |
+| Real unseen CDS (4 tasks) `mean_qcovhsp` vs. DIAMOND `-F 15` | 4 | 0/3/1 | 0.8724 | 0.8780 | −0.0056 |
+| Real unseen CDS (4 tasks) Wall time vs. MMseqs2 `-s 7.5` | 4 | 0/0/4 | 33.9 s | 7.3 s | 3.6–6.0× slower |
+| Real unseen CDS (4 tasks) Peak RSS vs. DIAMOND `-F 15` | 4 | 0/0/4 | 11,358 MB | 2,764 MB | 3.4–4.5× higher |
+
+- **Wins:** Ahead on all 5 CATH40 superfamily tasks vs. DIAMOND, MMseqs2, and BLAST+, ahead on all 4 real unseen CDS discovery tasks vs. DIAMOND `-F 15` (0.5657 vs. 0.5429), and ahead of Foldseek-ProstT5 on CATH40 Family AUC1 (0.9856 vs. 0.9245) and decoy calibration (1/1,000 vs. 86/1,000 at 1e-3; 0/1,000 vs. 64/1,000 on SCOPe40).
+- **Losses:** Behind Foldseek-ProstT5 GPU on intact-protein SF AUC1 (CATH40 0.3980 vs. 0.5313; SCOPe40 30,178t 0.4357 vs. 0.5833, −14.77 pp). On short 150 bp translated reads (`cath40_blastx_150bp`), leads SF AUC1 (+2.47 pp) but trails DIAMOND `--ultra -F 15` on F1@1e-3 (0.5497 vs. 0.5583, −0.86 pp); trails DIAMOND `-F 15` on `mean_qcovhsp` on `synechocystis_fs5` (0.806 vs. 0.827). Even with `build-native` CUDA + H100, end-to-end wall time (incl. startup) is slower than MMseqs2 (33.9 s vs. 7.3 s mean; on *Sulfolobus* 2,317q: 53.16 s vs. DIAMOND `--ultra` 26.4 s and MMseqs2 8.9 s) and peak RSS is 3.4–4.5× higher (11,358 MB vs. DIAMOND 2,764 MB; MMseqs2 3.6 GB on *Sulfolobus*).
+
+### 1. Remote Homology Sensitivity (SCOPe40 Dev & Blind-1 Held-Out Folds — Internal Panel)
 
 | Benchmark | Metric | DIAMOND `--ultra` (32 CPU threads) | DIAMOND `--ultra -F 15` (32 CPU threads) | MMseqs2 `-s 7.5` (32 CPU threads) | NCBI `blastx` (32 CPU threads) | Foldseek-ProstT5 (1× H100 GPU / 32 CPU threads) | **PARALLAX v0.10.0** (1× H100 GPU + 32 CPU threads) |
 |---|---|---:|---:|---:|---:|---:|---:|
