@@ -53,7 +53,8 @@ from .prefilter import (
 )
 from .dp import (
     compute_3di_comp_bias_cpu, compute_target_3di_bias_u8,
-    fsw3_dual_score_batch_cpu, fsw3_dual_score_batch_cuda,
+    fsw3_dual_score_batch_cpu,
+    _CPU_DP_IS_INT16, fsw3_dual_score_batch_cuda,
     fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
 )
 from .evalue import (
@@ -71,7 +72,7 @@ DEFAULT_MODEL_URL = (
 )
 DEFAULT_MODEL_SHA256 = "9a7ce3557ec57c3ba88801846a494a28410800834824ef5c03cedc1cad2ac3fe"
 SCORING_VERSION = 10
-VERSIONED_ALP_FILENAME = f"alp_dual_v{SCORING_VERSION}.json"
+VERSIONED_ALP_FILENAME = "alp_dual_v102.json"
 _BUNDLED_ALP_PATH = Path(__file__).resolve().parent / "_data" / VERSIONED_ALP_FILENAME
 
 # Uniform tiling & retrieval constants (identical across all query lengths and DB sizes)
@@ -143,9 +144,6 @@ def resolve_model_dir(model_dir: str | Path | None = None, quiet: bool = False) 
         if not (p / "esm3di.pt").exists():
             raise FileNotFoundError(f"Model weights not found at {p / 'esm3di.pt'}")
         return p
-    env_dir = os.environ.get("PARALLAX_MODEL_DIR")
-    if env_dir and (Path(env_dir) / "esm3di.pt").exists():
-        return Path(env_dir)
     def _stage_bundled_alp(mdir: Path) -> Path:
         dst = mdir / VERSIONED_ALP_FILENAME
         if not dst.exists() and _BUNDLED_ALP_PATH.is_file():
@@ -154,6 +152,10 @@ def resolve_model_dir(model_dir: str | Path | None = None, quiet: bool = False) 
             except OSError:
                 pass
         return mdir
+
+    env_dir = os.environ.get("PARALLAX_MODEL_DIR")
+    if env_dir and (Path(env_dir) / "esm3di.pt").exists():
+        return _stage_bundled_alp(Path(env_dir))
 
     cache_model = default_cache_dir() / DEFAULT_MODEL_NAME
     if (cache_model / "esm3di.pt").exists():
@@ -297,6 +299,7 @@ class ParallaxModels:
     """Loaded PARALLAX encoder, RVQ codebooks, and two-distribution EVD calibrators (blastx + blastp)."""
 
     def __init__(self, model_dir: str | Path | None = None, device: str = "auto", quiet: bool = False, _require_scoring_version: bool = True):
+        _explicit_model_dir = model_dir is not None
         self.model_dir = resolve_model_dir(model_dir, quiet=quiet)
         self.device = _resolve_device(device)
         self.model_sha256 = _sha256_file(self.model_dir / "esm3di.pt")[:16]
@@ -312,25 +315,34 @@ class ParallaxModels:
             self.b62_probs = np.ascontiguousarray((p / p.sum(axis=1, keepdims=True)).astype(np.float32))
 
         alp_v = self.model_dir / VERSIONED_ALP_FILENAME
-        alp_p = alp_v if alp_v.exists() else (self.model_dir / "alp_dual.json")
+        alp_legacy = self.model_dir / "alp_dual.json"
+        if alp_v.exists():
+            alp_p = alp_v
+        elif (not _explicit_model_dir) and _BUNDLED_ALP_PATH.is_file():
+            alp_p = _BUNDLED_ALP_PATH
+        elif alp_legacy.exists():
+            alp_p = alp_legacy
+        elif _BUNDLED_ALP_PATH.is_file():
+            alp_p = _BUNDLED_ALP_PATH
+        else:
+            alp_p = alp_v
         if alp_p.exists():
             alp = json.loads(alp_p.read_text())
             got_sv = int(alp.get("scoring_version", 0))
             if _require_scoring_version and got_sv != SCORING_VERSION:
                 raise RuntimeError(
                     f"Calibration file {alp_p} has scoring_version={got_sv}, expected {SCORING_VERSION}. "
-                    f"Omit model_dir to use the bundled v0.10.0 calibration, or run `parallax.calibrate_alp(..., save_to_model_dir=True)`."
+                    f"Omit model_dir to use the bundled v0.10.2 calibration, or run `parallax.calibrate_alp(..., save_to_model_dir=True)`."
                 )
             self.cal_evo = EValueCalibrator.from_dict(alp["evo"])
             self.cal_joint = EValueCalibrator.from_dict(alp["joint"])
             self.cal_evo_blastp = EValueCalibrator.from_dict(alp["evo_blastp"]) if "evo_blastp" in alp else self.cal_evo
             self.cal_joint_blastp = EValueCalibrator.from_dict(alp["joint_blastp"]) if "joint_blastp" in alp else self.cal_joint
         else:
-            self.cal_evo = EValueCalibrator(lam0=0.838504, K0=0.0069918034, fs_pen=CALIBRATED_FS, h_entropy=BLOSUM62_REL_ENTROPY_NATS, lam_rev=0.9400, K_rev=0.264406)
-            self.cal_joint = EValueCalibrator(lam0=0.175706, K0=1.9795019e-07, fs_pen=CALIBRATED_FS_J, h_entropy=0.702883, lam_rev=0.5100, K_rev=0.00022599891)
-            self.cal_evo_blastp = EValueCalibrator(lam0=0.839276, K0=0.004597413, fs_pen=CALIBRATED_FS, h_entropy=BLOSUM62_REL_ENTROPY_NATS, lam_rev=0.8500, K_rev=0.055684)
-            self.cal_joint_blastp = EValueCalibrator(lam0=0.195021, K0=3.3714607e-07, fs_pen=CALIBRATED_FS_J, h_entropy=0.702883, lam_rev=0.5600, K_rev=0.00042959245)
-
+            self.cal_evo = EValueCalibrator(lam0=0.9009999999999998, K0=0.09688397837900652, fs_pen=CALIBRATED_FS, h_entropy=0.3862737419312173, lam_rev=0.76, K_rev=0.04515920204416465)
+            self.cal_joint = EValueCalibrator(lam0=0.15, K0=3.4391174701713346e-07, fs_pen=CALIBRATED_FS_J, h_entropy=0.6560569412327446, lam_rev=0.36, K_rev=0.00014496471226033882)
+            self.cal_evo_blastp = EValueCalibrator(lam0=0.8419999999999999, K0=0.025845612533191974, fs_pen=CALIBRATED_FS, h_entropy=0.3862737419312173, lam_rev=0.71, K_rev=0.015575542633879023)
+            self.cal_joint_blastp = EValueCalibrator(lam0=0.155, K0=5.237766701564957e-07, fs_pen=CALIBRATED_FS_J, h_entropy=0.6560569412327446, lam_rev=0.38, K_rev=0.00021009069458451267)
 
 class ParallaxBlock:
     """Memory-mapped target database block (<= ~250M AA, ~1.3 GB hot DP + PQ-60).
@@ -647,7 +659,7 @@ class ParallaxIndex:
 
 
 def _encode_target_block(
-    recs: list[tuple[str, str]], models: ParallaxModels, encode_chunk: int = 8192,
+    recs: list[tuple[str, str]], models: ParallaxModels, encode_chunk: int = 8192, _already_sorted: bool = False,
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Encode a block of protein records into compact hot DP store (5 B/res) + raw float32 embeddings."""
     names = [nm for nm, _ in recs]
@@ -669,31 +681,43 @@ def _encode_target_block(
     b62_probs_t = torch.from_numpy(models.b62_probs).to(dev)
     b62_nats_t = torch.from_numpy(BLOSUM62_NATS).to(dev)
 
+    if _already_sorted:
+        canon_ord = np.arange(n_t, dtype=np.int64)
+    else:
+        canon_ord = np.array(
+            sorted(range(n_t), key=lambda i: (len(aa_list[i]), hashlib.blake2b(aa_list[i].tobytes(), digest_size=8).digest())),
+            dtype=np.int64,
+        )
     with torch.no_grad():
         for s in range(0, n_t, encode_chunk):
             e = min(n_t, s + encode_chunk)
-            sub_aa = aa_list[s:e]
+            idxs = canon_ord[s:e]
+            sub_aa = [aa_list[int(i)] for i in idxs]
             s3_t1, _, _, pssm_l, pooled = models.runner.encode_aa_list(sub_aa, need_pssm=True, need_pooled=True)
-            t_emb_raw[s:e] = pooled
-            pos_s = int(t_offsets[s]); pos_e = int(t_offsets[e])
-            c_aa = []; c_ps = []
-            cur = 0
-            for ii in range(e - s):
+            c_aa = []; c_ps = []; spans = []
+            for ii, orig_i in enumerate(idxs):
+                oi = int(orig_i)
+                t_emb_raw[oi] = pooled[ii]
                 aa_arr = sub_aa[ii]; L = len(aa_arr)
                 if L == 0:
                     continue
-                t_aa[pos_s + cur : pos_s + cur + L] = aa_arr
-                t_3di[pos_s + cur : pos_s + cur + L] = s3_t1[ii]
-                c_aa.append(aa_arr); c_ps.append(pssm_l[ii])
-                cur += L
+                ps_i = int(t_offsets[oi]); pe_i = int(t_offsets[oi + 1])
+                t_aa[ps_i:pe_i] = aa_arr
+                t_3di[ps_i:pe_i] = s3_t1[ii]
+                c_aa.append(aa_arr); c_ps.append(pssm_l[ii]); spans.append((ps_i, pe_i))
             if c_aa:
                 aa_c = torch.from_numpy(np.concatenate(c_aa).astype(np.int64)).to(dev).clamp(max=19)
                 ps_c = torch.from_numpy(np.concatenate(c_ps, axis=0)).to(dev)
                 p_evo = torch.softmax(ps_c + aa_bg_log_t, dim=-1)
                 p_post = 0.5 * b62_probs_t[aa_c] + 0.5 * p_evo
                 delta_m = ((torch.log(p_post.clamp_min(1e-5)) - aa_bg_log_t) - b62_nats_t[aa_c]).cpu().numpy()
-                t_rvq[pos_s:pos_e] = encode_rvq_4x16(delta_m, models.rvq_cb, device=models.device)
-                del aa_c, ps_c, p_evo, p_post, delta_m
+                rvq_sub = encode_rvq_4x16(delta_m, models.rvq_cb, device=models.device)
+                cur = 0
+                for ps_i, pe_i in spans:
+                    L = pe_i - ps_i
+                    t_rvq[ps_i:pe_i] = rvq_sub[cur : cur + L]
+                    cur += L
+                del aa_c, ps_c, p_evo, p_post, delta_m, rvq_sub
             del pssm_l, s3_t1, pooled
             gc.collect()
 
@@ -763,7 +787,11 @@ def index(
         nonlocal t_emb_mean, pq_centroids, total_targets, total_aa
         bdir = blocks_root / f"b{bid:04d}"
         done_p = bdir / ".done"
-        fp = _block_fingerprint(recs, block_aa_limit, models.model_sha256)
+        recs_ord = sorted(
+            recs,
+            key=lambda r: (hashlib.blake2b(protein_to_aa_idx(r[1]).tobytes(), digest_size=8).digest(), len(r[1]), r[0]),
+        )
+        fp = _block_fingerprint(recs_ord, block_aa_limit, models.model_sha256)
         if resume and done_p.exists() and (bdir / "block_meta.json").exists() and t_emb_mean is not None and pq_centroids is not None:
             meta = json.loads((bdir / "block_meta.json").read_text())
             if (
@@ -778,14 +806,23 @@ def index(
                 return
         bdir.mkdir(parents=True, exist_ok=True)
         done_p.unlink(missing_ok=True)
-        names, t_offsets, t_aa, t_3di, t_rvq, t_bias, t_emb_raw = _encode_target_block(recs, models, encode_chunk)
+        names, t_offsets, t_aa, t_3di, t_rvq, t_bias, t_emb_raw = _encode_target_block(
+            recs_ord, models, encode_chunk, _already_sorted=True,
+        )
+        canon_ord = np.arange(len(recs_ord), dtype=np.int64)
         if t_emb_mean is None:
-            t_emb_mean = (t_emb_raw.mean(axis=0) if len(t_emb_raw) > 0 else np.zeros(models.runner.hidden_size, dtype=np.float32)).astype(np.float32)
+            if len(t_emb_raw) > 0:
+                acc64 = np.zeros(models.runner.hidden_size, dtype=np.float64)
+                for cs in range(0, len(t_emb_raw), 16384):
+                    acc64 += t_emb_raw[cs : cs + 16384].sum(axis=0, dtype=np.float64)
+                t_emb_mean = (acc64 / float(len(t_emb_raw))).astype(np.float32)
+            else:
+                t_emb_mean = np.zeros(models.runner.hidden_size, dtype=np.float32)
             np.save(t_emb_mean_p, t_emb_mean)
         t_emb_c = t_emb_raw - t_emb_mean[None, :]
         t_emb_c /= np.maximum(1e-8, np.linalg.norm(t_emb_c, axis=1, keepdims=True))
         if pq_centroids is None:
-            pq_centroids = fit_pq60(t_emb_c, device=models.device) if len(t_emb_c) > 0 else np.zeros((PQ_M, 256, models.runner.hidden_size // PQ_M), dtype=np.float32)
+            pq_centroids = fit_pq60(t_emb_c, device=models.device, canon_order=canon_ord) if len(t_emb_c) > 0 else np.zeros((PQ_M, 256, models.runner.hidden_size // PQ_M), dtype=np.float32)
             np.save(pq_cb_p, pq_centroids)
         t_pq = encode_pq60(t_emb_c, pq_centroids, device=models.device) if len(t_emb_c) > 0 else np.empty((0, PQ_M), dtype=np.uint8)
 
@@ -811,7 +848,11 @@ def index(
         del t_offsets, t_aa, t_3di, t_rvq, t_bias, t_emb_raw, t_emb_c, t_pq, names
         gc.collect()
 
-    for rec in iter_sequences(target_fasta):
+    all_recs = sorted(
+        iter_sequences(target_fasta),
+        key=lambda r: (hashlib.blake2b(protein_to_aa_idx(r[1]).tobytes(), digest_size=8).digest(), len(r[1]), r[0]),
+    )
+    for rec in all_recs:
         cur_recs.append(rec)
         cur_aa += len(rec[1])
         if cur_aa >= block_aa_limit:
@@ -1215,7 +1256,7 @@ def _search_chunk_against_block(
         "t_offsets": ha["t_offsets"], "t_aa": ha["t_aa"], "t_3di": ha["t_3di"],
         "t_rvq": ha["t_rvq"], "t_bias": ha["t_bias"],
     }
-    def _score_pairs(pq, pt, po, pl, rev_t: bool):
+    def _score_pairs(pq, pt, po, pl, rev_t: bool, force_fp32: bool = False):
         if use_gpu_blk:
             return fsw3_dual_score_batch_cuda(
                 pq, pt, po, pl, q_gpu, t_gpu, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
@@ -1230,6 +1271,7 @@ def _search_chunk_against_block(
             CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN,
             rev_t, use_joint_channel, q_stride=3, q_3di_prof_flat=q_prof,
             go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J,
+            force_fp32=force_fp32,
         )
 
     sc_evo, sc_jnt = _score_pairs(pair_q, pair_t, pair_off, pair_len, False)
@@ -1255,8 +1297,14 @@ def _search_chunk_against_block(
             qry_k = np.empty(len(sat_w), dtype=pk_dt)
             qry_k["q"] = last_q; qry_k["t"] = last_t; qry_k["o"] = last_o
             l_pos = np.searchsorted(all_k, qry_k)
-            l_se = sc_evo[l_pos]
-            l_sj = sc_jnt[l_pos]
+            if (not use_gpu_blk) and _CPU_DP_IS_INT16:
+                l_se, l_sj = _score_pairs(
+                    pair_q[l_pos], pair_t[l_pos], pair_off[l_pos], pair_len[l_pos],
+                    False, force_fp32=True,
+                )
+            else:
+                l_se = sc_evo[l_pos]
+                l_sj = sc_jnt[l_pos]
             l_tau = win_tau[sat_w]
             l_inv_sq = 1.0 / np.sqrt(np.maximum(1.0, l_tau))
             l_ae = compute_pair_areas_batch_numba(last_q, last_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
@@ -1315,6 +1363,28 @@ def _search_chunk_against_block(
         p_areas_j = p_areas_e
         ev_nom_j = None
         ev_nom = ev_nom_e
+
+    if (not use_gpu_blk) and _CPU_DP_IS_INT16:
+        lam_max = max(cal_e.lam0, cal_j.lam0 if use_joint_channel else 0.0)
+        q_err_fac = np.exp(np.minimum(50.0, lam_max * (pair_len.astype(np.float64) / 64.0)))
+        cand_fp32 = np.nonzero(ev_nom <= (float(evalue) * q_err_fac))[0].astype(np.int64)
+        if len(cand_fp32) > 0:
+            se_f, sj_f = _score_pairs(
+                pair_q[cand_fp32], pair_t[cand_fp32], pair_off[cand_fp32], pair_len[cand_fp32],
+                False, force_fp32=True,
+            )
+            sc_evo[cand_fp32] = se_f
+            ev_nom_e[cand_fp32] = clamped_exp_evalue(
+                bonf * cal_e.K0 * p_areas_e[cand_fp32], (cal_e.lam0 * inv_sq_tau[cand_fp32]) * se_f,
+            )
+            if use_joint_channel:
+                sc_jnt[cand_fp32] = sj_f
+                ev_nom_j[cand_fp32] = clamped_exp_evalue(
+                    bonf * cal_j.K0 * p_areas_j[cand_fp32], (cal_j.lam0 * inv_sq_tau[cand_fp32]) * sj_f,
+                )
+                ev_nom[cand_fp32] = np.minimum(ev_nom_e[cand_fp32], ev_nom_j[cand_fp32])
+            else:
+                ev_nom[cand_fp32] = ev_nom_e[cand_fp32]
 
     nom_idx = np.nonzero(ev_nom <= evalue)[0].astype(np.int64)
     t_accum["n_nom_survivors"] += len(nom_idx)
@@ -1376,7 +1446,7 @@ def _search_chunk_against_block(
         keep_r = np.empty(len(u_pq), dtype=bool); keep_r[0] = True
         keep_r[1:] = (u_pq[1:] != u_pq[:-1]) | (u_pt[1:] != u_pt[:-1]) | (u_po[1:] != u_po[:-1]) | (u_pl[1:] != u_pl[:-1])
         u_pq = u_pq[keep_r]; u_pt = u_pt[keep_r]; u_po = u_po[keep_r]; u_pl = u_pl[keep_r]; u_canon = u_canon[keep_r]
-        re_u, rj_u = _score_pairs(u_pq, u_pt, u_po, u_pl, True)
+        re_u, rj_u = _score_pairs(u_pq, u_pt, u_po, u_pl, True, force_fp32=_CPU_DP_IS_INT16)
 
         # Group by exact 4-tuple (qi, ti, canon_win_off, win_len_nt) where win_len_nt is in
         # 2-strand codon-step nucleotide positions (shared across all 3 frames on a window)
@@ -2035,8 +2105,8 @@ def calibrate_alp(
         aa_evo = int(blk_evo.total_aa)
         bg3_cal = idx_cal.bg3.astype(np.float64)
         t_gpu_evo = blk_evo.get_gpu_dp(dev) if use_gpu else None
-        csr_evo = blk_evo.get_transient_csr() if n_t_evo > SPARSE_TOP_K else None
-        csr_gpu_evo = blk_evo.get_gpu_csr(dev) if (csr_evo is not None and t_gpu_evo is not None) else None
+        csr_evo = None
+        csr_gpu_evo = None
         evo_q_pool = perm
     else:
         n_split_e = min(max(1, n_targets_sample), len(perm) // 2)

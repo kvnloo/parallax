@@ -61,55 +61,55 @@ PQ_K = 256
 
 
 @torch.no_grad()
-def fit_pq60(emb_c: np.ndarray, n_iters: int = 15, seed: int = 42, device: str = "cuda") -> np.ndarray:
-    """Fit 60-subspace x 256-centroid Product Quantizer on centered L2-normalized (N, D) float32 embeddings.
-
-    Returns float32 centroids of shape (60, 256, D // 60). For N <= 256, stores exact vectors in
-    slots 0..N-1 for zero quantization error on small databases.
-    """
+def fit_pq60(
+    emb_c: np.ndarray,
+    n_iters: int = 15,
+    seed: int = 42,
+    device: str = "cuda",
+    canon_order: np.ndarray | None = None,
+) -> np.ndarray:
+    """Fit M-subspace Product Quantizer centroids deterministically (zero RNG, order- & seed-invariant)."""
+    del seed
     N, D = emb_c.shape
     if D % PQ_M != 0:
-        raise ValueError(f"Embedding dimension {D} must be divisible by PQ_M={PQ_M}")
+        raise ValueError(f"Embedding dim {D} not divisible by PQ_M={PQ_M}")
     ds = D // PQ_M
     if N == 0:
         return np.zeros((PQ_M, PQ_K, ds), dtype=np.float32)
-    if N <= PQ_K:
-        cb = np.zeros((PQ_M, PQ_K, ds), dtype=np.float32)
-        sub = emb_c.astype(np.float32, copy=False).reshape(N, PQ_M, ds).transpose(1, 0, 2)
-        cb[:, :N, :] = sub
-        return cb
-
-    dev = torch.device(device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu")
-    rng = np.random.default_rng(seed)
+    if canon_order is not None and len(canon_order) == N:
+        order = np.asarray(canon_order, dtype=np.int64)
+    else:
+        order = np.array(sorted(range(N), key=lambda i: emb_c[i].tobytes()), dtype=np.int64)
+    emb_ord = emb_c[order]
     n_fit = min(N, 120_000)
-    idx_sub = rng.choice(N, n_fit, replace=False) if N > n_fit else np.arange(N)
-    x = torch.from_numpy(np.ascontiguousarray(emb_c[idx_sub], dtype=np.float32)).to(dev).reshape(n_fit, PQ_M, ds)
-    x_m = x.permute(1, 0, 2).contiguous()  # (M, n_fit, ds)
-
-    init_idx = torch.from_numpy(rng.choice(n_fit, PQ_K, replace=False)).to(dev)
-    c = x_m[:, init_idx, :].clone()  # (M, K, ds)
+    if N > n_fit:
+        sub_idx = np.linspace(0, N - 1, n_fit, dtype=np.int64)
+        X_np = np.ascontiguousarray(emb_ord[sub_idx].reshape(n_fit, PQ_M, ds), dtype=np.float32)
+    else:
+        X_np = np.ascontiguousarray(emb_ord.reshape(N, PQ_M, ds), dtype=np.float32)
+    Nf = X_np.shape[0]
+    dev = torch.device(device if (str(device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
+    X = torch.from_numpy(X_np).to(dev)
+    init_idx = np.linspace(0, Nf - 1, PQ_K, dtype=np.int64) if Nf >= PQ_K else (np.arange(PQ_K, dtype=np.int64) % Nf)
+    C_np = np.ascontiguousarray(X_np[init_idx].transpose(1, 0, 2), dtype=np.float32)
+    X_cpu64 = X_np.astype(np.float64)
     for _ in range(n_iters):
-        # Process subspaces in chunks of 12 to keep VRAM < 1.2 GB
-        for m0 in range(0, PQ_M, 12):
-            m1 = min(PQ_M, m0 + 12)
-            xm = x_m[m0:m1]        # (mc, n_fit, ds)
-            cm = c[m0:m1]          # (mc, K, ds)
-            # ||x - c||^2 = ||x||^2 + ||c||^2 - 2 x.c
-            c_n2 = (cm * cm).sum(dim=2, keepdim=True).transpose(1, 2)  # (mc, 1, K)
-            assign = (c_n2 - 2.0 * torch.bmm(xm, cm.transpose(1, 2))).argmin(dim=2)  # (mc, n_fit)
-            # Scatter-add centroid updates
-            mc = m1 - m0
-            new_c = torch.zeros_like(cm)
-            cnt = torch.zeros((mc, PQ_K, 1), dtype=torch.float32, device=dev)
-            idx_exp = assign.unsqueeze(2).expand(-1, -1, ds)
-            new_c.scatter_add_(1, idx_exp, xm)
-            cnt.scatter_add_(1, assign.unsqueeze(2), torch.ones((mc, n_fit, 1), dtype=torch.float32, device=dev))
-            nonempty = cnt.squeeze(2) > 0
-            new_c[nonempty] /= cnt[nonempty]
-            cm[nonempty] = new_c[nonempty]
-            c[m0:m1] = cm
-    return c.cpu().numpy()
-
+        C_t = torch.from_numpy(C_np).to(dev)
+        C_sq = (C_t * C_t).sum(dim=-1)
+        assigns = np.empty((Nf, PQ_M), dtype=np.int32)
+        for s in range(0, Nf, 8192):
+            e = min(Nf, s + 8192)
+            xb = X[s:e]
+            dots = torch.einsum("nmd,mkd->nmk", xb, C_t)
+            assigns[s:e] = (C_sq.unsqueeze(0) - 2.0 * dots).argmin(dim=-1).cpu().numpy().astype(np.int32)
+        for m in range(PQ_M):
+            am = assigns[:, m]
+            cnt = np.bincount(am, minlength=PQ_K)
+            sums = np.zeros((PQ_K, ds), dtype=np.float64)
+            np.add.at(sums, am, X_cpu64[:, m, :])
+            nz = cnt > 0
+            C_np[m, nz] = (sums[nz] / cnt[nz, None]).astype(np.float32)
+    return C_np
 
 @torch.no_grad()
 def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", batch: int = 32_768) -> np.ndarray:

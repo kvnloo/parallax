@@ -107,7 +107,7 @@ def test_evalue_zero_preserves_exact_zero_hits_blastp_and_blastx(tmp_path):
     rng = np.random.default_rng(77)
     aa = np.array(list(AA_ALPHABET[:20]))
     long_prot = "".join(rng.choice(aa, size=800))
-    win_dna = _back_translate(long_prot[:350], rng)  # 1050 nt = 1 full blastx window (ex > 700 -> E=0.0)
+    win_dna = _back_translate(long_prot[:500], rng)  # 1500 nt = 1 full blastx window (ex > 700 -> E=0.0)
 
     t_faa = tmp_path / "t.faa"
     t_faa.write_text(f">long_p\n{long_prot}\n")
@@ -124,7 +124,7 @@ def test_evalue_zero_preserves_exact_zero_hits_blastp_and_blastx(tmp_path):
     hits_p0 = parallax.blastp(qp_faa, idx, models=models, evalue=0.0, quiet=True)
     assert hits_p0 == hits_p10, f"blastp dropped E=0.0 hit at evalue=0.0: got {hits_p0}"
 
-    # blastx: single 1050-nt window with E=0.0 at evalue=10.0 MUST survive evalue=0.0 identically
+    # blastx: single 1500-nt window with E=0.0 at evalue=10.0 MUST survive evalue=0.0 identically
     hits_x10 = parallax.search(qx_fna, idx, models=models, evalue=10.0, quiet=True)
     assert len(hits_x10) == 1 and float(hits_x10[0].split("\t")[10]) == 0.0
     hits_x0 = parallax.search(qx_fna, idx, models=models, evalue=0.0, quiet=True)

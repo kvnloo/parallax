@@ -1,0 +1,40 @@
+{
+  "scoring_version": 10,
+  "evo": {
+    "lam0": 0.9009999999999998,
+    "K0": 0.09688397837900652,
+    "fs_pen": 3.8,
+    "h_entropy": 0.3862737419312173,
+    "lam_rev": 0.76,
+    "K_rev": 0.04515920204416465
+  },
+  "joint": {
+    "lam0": 0.15,
+    "K0": 3.4391174701713346e-07,
+    "fs_pen": 2.4,
+    "h_entropy": 0.6560569412327446,
+    "lam_rev": 0.36,
+    "K_rev": 0.00014496471226033882
+  },
+  "evo_blastp": {
+    "lam0": 0.8419999999999999,
+    "K0": 0.025845612533191974,
+    "fs_pen": 3.8,
+    "h_entropy": 0.3862737419312173,
+    "lam_rev": 0.71,
+    "K_rev": 0.015575542633879023
+  },
+  "joint_blastp": {
+    "lam0": 0.155,
+    "K0": 5.237766701564957e-07,
+    "fs_pen": 2.4,
+    "h_entropy": 0.6560569412327446,
+    "lam_rev": 0.38,
+    "K_rev": 0.00021009069458451267
+  },
+  "calibration_provenance": {
+    "fasta": "unfiltered_swissprot_2500_excl_open3_and_null_rev",
+    "fasta_sha256": "e7fd252fce0c52ace686c8b4accf60af0c7635385645ab8ea38ac28bcc4a9241",
+    "seed": 42
+  }
+}

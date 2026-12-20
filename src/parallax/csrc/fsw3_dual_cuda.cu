@@ -70,21 +70,6 @@ __device__ __forceinline__ void _warp_sub_score(
     }
 }
 
-__device__ __forceinline__ __half2 _warp_solve_E_h2(
-    __half2 M_lane, __half2 E_0, int lane, __half2 v_go, __half2 v_ge, __half2 v_lge, __half2 v_lp1ge
-) {
-    __half2 P = (lane == 0)
-        ? __hmax2(E_0, __hadd2(__hsub2(M_lane, v_go), v_ge))
-        : __hadd2(__hsub2(M_lane, v_go), v_lp1ge);
-    #pragma unroll
-    for (int d = 1; d < 32; d <<= 1) {
-        __half2 tmp = __shfl_up_sync(0xffffffffu, P, d);
-        if (lane >= d) P = __hmax2(P, tmp);
-    }
-    __half2 P_prev = __shfl_up_sync(0xffffffffu, P, 1);
-    return (lane == 0) ? E_0 : __hsub2(P_prev, v_lge);
-}
-
 __device__ __forceinline__ float _warp_solve_E_f32(
     float M_lane, float E_0, int lane, float go, float ge, float lane_ge, float lp1_ge
 ) {
@@ -98,11 +83,31 @@ __device__ __forceinline__ float _warp_solve_E_f32(
     return (lane == 0) ? E_0 : (P_prev - lane_ge);
 }
 
+__device__ __forceinline__ float2 _f2_max(float2 a, float2 b) { return make_float2(fmaxf(a.x, b.x), fmaxf(a.y, b.y)); }
+__device__ __forceinline__ float2 _f2_add(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); }
+__device__ __forceinline__ float2 _f2_sub(float2 a, float2 b) { return make_float2(a.x - b.x, a.y - b.y); }
+__device__ __forceinline__ float2 _f2_shfl_up(float2 v, int d) {
+    return make_float2(__shfl_up_sync(0xffffffffu, v.x, d), __shfl_up_sync(0xffffffffu, v.y, d));
+}
+__device__ __forceinline__ float2 _f2_shfl_down(float2 v, int d) {
+    return make_float2(__shfl_down_sync(0xffffffffu, v.x, d), __shfl_down_sync(0xffffffffu, v.y, d));
+}
+
+template <bool COMPUTE_JNT>
+__device__ __forceinline__ float2 _warp_solve_E_f2(
+    float2 M_lane, float2 E_0, int lane, float2 v_go, float2 v_ge, float2 v_lge, float2 v_lp1ge
+) {
+    float ex = _warp_solve_E_f32(M_lane.x, E_0.x, lane, v_go.x, v_ge.x, v_lge.x, v_lp1ge.x);
+    float ey = COMPUTE_JNT ? _warp_solve_E_f32(M_lane.y, E_0.y, lane, v_go.y, v_ge.y, v_lge.y, v_lp1ge.y) : 0.0f;
+    return make_float2(ex, ey);
+}
+
 // =============================================================================
-// 1. DUAL-CHANNEL HALF2 DP SCORE: WARP-PER-PAIR (32 cols/strip) + CTA-1024 (1024 cols/strip)
+// 1. DUAL-CHANNEL EXACT FLOAT32 DP SCORE: WARP-PER-PAIR (32 cols/strip) + CTA-1024 (1024 cols/strip)
+//    Exact IEEE-754 float32 arithmetic matching CPU fsw3_dual_fp32_scalar_cpp (zero fp16 drift or overflow).
 // =============================================================================
 template <bool COMPUTE_JNT, int QS_STEP, bool HAS_PROF>
-__global__ void __launch_bounds__(256, 4) fsw3_dual_warp_h2_kernel(
+__global__ void __launch_bounds__(256, 4) fsw3_dual_warp_f32_kernel(
     int32_t P,
     const int32_t* __restrict__ pair_q_idx, const int32_t* __restrict__ pair_t_idx,
     const int32_t* __restrict__ pair_q_off, const int32_t* __restrict__ pair_q_len,
@@ -110,7 +115,7 @@ __global__ void __launch_bounds__(256, 4) fsw3_dual_warp_h2_kernel(
     const float* __restrict__ q_alpha_flat, const float* __restrict__ q_bias_flat,
     const int64_t* __restrict__ t_offsets, const uint8_t* __restrict__ t_aa_flat, const uint8_t* __restrict__ t_3di_flat,
     const uint16_t* __restrict__ t_rvq_flat, const uint8_t* __restrict__ t_bias_flat,
-    __half2* __restrict__ bnd_buf, int32_t max_lq_stride, int32_t* __restrict__ cursor,
+    float2* __restrict__ bnd_buf, int32_t max_lq_stride, int32_t* __restrict__ cursor,
     float go, float ge, float fs, float stop_pen, float go_j, float ge_j, float fs_j, int32_t reverse_target,
     const int8_t* __restrict__ q_3di_prof_flat,
     float* __restrict__ out_evo, float* __restrict__ out_jnt
@@ -127,11 +132,11 @@ __global__ void __launch_bounds__(256, 4) fsw3_dual_warp_h2_kernel(
     const int lane = threadIdx.x & 31;
     const bool has_tbias = (t_bias_flat != nullptr);
     const bool rev = (reverse_target != 0);
-    __half2* my_bnd = bnd_buf + (int64_t)warp_id * (int64_t)max_lq_stride * 2;
-    const __half2 v_zero = __float2half2_rn(0.0f), v_neg = __float2half2_rn(-10000.0f);
-    const __half2 v_go = __floats2half2_rn(go, go_j), v_ge = __floats2half2_rn(ge, ge_j), v_fs = __floats2half2_rn(fs, fs_j);
-    const __half2 v_lge = __hmul2(__half2half2(__int2half_rn(lane)), v_ge);
-    const __half2 v_lp1ge = __hmul2(__half2half2(__int2half_rn(lane + 1)), v_ge);
+    float2* my_bnd = bnd_buf + (int64_t)warp_id * (int64_t)max_lq_stride * 2;
+    const float2 v_zero = make_float2(0.0f, 0.0f), v_neg = make_float2(-1e9f, -1e9f);
+    const float2 v_go = make_float2(go, go_j), v_ge = make_float2(ge, ge_j), v_fs = make_float2(fs, fs_j);
+    const float2 v_lge = make_float2((float)lane * ge, (float)lane * ge_j);
+    const float2 v_lp1ge = make_float2((float)(lane + 1) * ge, (float)(lane + 1) * ge_j);
 
     while (true) {
         int32_t p = (lane == 0) ? atomicAdd(cursor, 1) : 0;
@@ -146,7 +151,7 @@ __global__ void __launch_bounds__(256, 4) fsw3_dual_warp_h2_kernel(
             if (lane == 0) { out_evo[p] = 0.0f; if constexpr (COMPUTE_JNT) out_jnt[p] = 0.0f; }
             continue;
         }
-        __half2 v_best = v_zero;
+        float2 v_best = v_zero;
         for (int32_t j0 = 0; j0 < Lt; j0 += 32) {
             const int32_t j = j0 + lane;
             const bool active_j = (j < Lt);
@@ -160,9 +165,9 @@ __global__ void __launch_bounds__(256, 4) fsw3_dual_warp_h2_kernel(
                 if (has_tbias) t_bi = (float)t_bias_flat[tj] * 0.02f;
             }
             const bool ta_valid = (ta < 20), ta_stop = (ta == 20);
-            __half2 h1 = v_zero, h2 = v_zero, h3 = v_zero, h4 = v_zero;
-            __half2 i1 = v_neg, i2 = v_neg, i3 = v_neg;
-            __half2 bh1 = v_zero, bh2 = v_zero, bh3 = v_zero, bh4 = v_zero;
+            float2 h1 = v_zero, h2 = v_zero, h3 = v_zero, h4 = v_zero;
+            float2 i1 = v_neg, i2 = v_neg, i3 = v_neg;
+            float2 bh1 = v_zero, bh2 = v_zero, bh3 = v_zero, bh4 = v_zero;
             const bool has_prev = (j0 > 0), has_next = (j0 + 32 < Lt);
 
             for (int32_t i = 0; i < Lq; ++i) {
@@ -172,52 +177,51 @@ __global__ void __launch_bounds__(256, 4) fsw3_dual_warp_h2_kernel(
                     lane, q_aa_flat[qp], active_j, ta_valid, ta_stop,
                     ta, t3d, r0, r1, r2, r3, t_bi, qp,
                     q_3di_flat, q_alpha_flat, q_bias_flat, q_3di_prof_flat,
-                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, -10000.0f, se, sj
+                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, -1e9f, se, sj
                 );
-                __half2 v_s = __floats2half2_rn(se, sj);
-                __half2 in_h = v_zero, in_e = v_neg;
-                if (has_prev && lane == 0) { const __half2* bp = my_bnd + i * 2; in_h = bp[0]; in_e = bp[1]; }
+                float2 v_s = make_float2(se, sj);
+                float2 in_h = v_zero, in_e = v_neg;
+                if (has_prev && lane == 0) { const float2* bp = my_bnd + i * 2; in_h = bp[0]; in_e = bp[1]; }
 
-                __half2 pm = v_zero, i_cur = v_neg;
+                float2 pm = v_zero, i_cur = v_neg;
                 if constexpr (QS_STEP == 1) {
-                    __half2 h1_l = __shfl_up_sync(0xffffffffu, h1, 1);
+                    float2 h1_l = _f2_shfl_up(h1, 1);
                     if (lane == 0) h1_l = bh1;
-                    if (i >= 1) { pm = __hmax2(pm, h1_l); i_cur = __hmax2(__hsub2(h1, v_go), __hsub2(i1, v_ge)); }
+                    if (i >= 1) { pm = _f2_max(pm, h1_l); i_cur = _f2_max(_f2_sub(h1, v_go), _f2_sub(i1, v_ge)); }
                 } else {
-                    __half2 h3_l = __shfl_up_sync(0xffffffffu, h3, 1);
-                    __half2 h2_l = __shfl_up_sync(0xffffffffu, h2, 1);
-                    __half2 h4_l = __shfl_up_sync(0xffffffffu, h4, 1);
+                    float2 h3_l = _f2_shfl_up(h3, 1);
+                    float2 h2_l = _f2_shfl_up(h2, 1);
+                    float2 h4_l = _f2_shfl_up(h4, 1);
                     if (lane == 0) { h3_l = bh3; h2_l = bh2; h4_l = bh4; }
-                    if (i >= 3) pm = __hmax2(pm, h3_l);
-                    if (i >= 2) pm = __hmax2(pm, __hsub2(h2_l, v_fs));
-                    if (i >= 4) pm = __hmax2(pm, __hsub2(h4_l, v_fs));
-                    if (i >= 3) i_cur = __hmax2(__hsub2(h3, v_go), __hsub2(i3, v_ge));
+                    if (i >= 3) pm = _f2_max(pm, h3_l);
+                    if (i >= 2) pm = _f2_max(pm, _f2_sub(h2_l, v_fs));
+                    if (i >= 4) pm = _f2_max(pm, _f2_sub(h4_l, v_fs));
+                    if (i >= 3) i_cur = _f2_max(_f2_sub(h3, v_go), _f2_sub(i3, v_ge));
                 }
-                __half2 M_loc = active_j ? __hmax2(v_zero, __hmax2(__hadd2(pm, v_s), i_cur)) : v_zero;
-                __half2 E_0 = has_prev ? __hmax2(__hsub2(in_h, v_go), __hsub2(in_e, v_ge)) : v_neg;
-                __half2 E_cur = _warp_solve_E_h2(M_loc, E_0, lane, v_go, v_ge, v_lge, v_lp1ge);
-                __half2 h_cur = active_j ? __hmax2(M_loc, E_cur) : v_zero;
-                v_best = __hmax2(v_best, h_cur);
+                float2 M_loc = active_j ? _f2_max(v_zero, _f2_max(_f2_add(pm, v_s), i_cur)) : v_zero;
+                float2 E_0 = has_prev ? _f2_max(_f2_sub(in_h, v_go), _f2_sub(in_e, v_ge)) : v_neg;
+                float2 E_cur = _warp_solve_E_f2<COMPUTE_JNT>(M_loc, E_0, lane, v_go, v_ge, v_lge, v_lp1ge);
+                float2 h_cur = active_j ? _f2_max(M_loc, E_cur) : v_zero;
+                v_best = _f2_max(v_best, h_cur);
 
                 h4 = h3; h3 = h2; h2 = h1; h1 = h_cur;
                 i3 = i2; i2 = i1; i1 = i_cur;
                 if (lane == 0) { bh4 = bh3; bh3 = bh2; bh2 = bh1; bh1 = in_h; }
-                if (has_next && lane == 31) { __half2* bp = my_bnd + i * 2; bp[0] = h_cur; bp[1] = E_cur; }
+                if (has_next && lane == 31) { float2* bp = my_bnd + i * 2; bp[0] = h_cur; bp[1] = E_cur; }
             }
             __syncwarp(0xffffffffu);
         }
         #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) v_best = __hmax2(v_best, __shfl_down_sync(0xffffffffu, v_best, d));
+        for (int d = 16; d > 0; d >>= 1) v_best = _f2_max(v_best, _f2_shfl_down(v_best, d));
         if (lane == 0) {
-            float2 res = __half22float2(v_best);
-            out_evo[p] = res.x;
-            if constexpr (COMPUTE_JNT) out_jnt[p] = res.y;
+            out_evo[p] = v_best.x;
+            if constexpr (COMPUTE_JNT) out_jnt[p] = v_best.y;
         }
     }
 }
 
 template <bool COMPUTE_JNT, int QS_STEP, bool HAS_PROF>
-__global__ void __launch_bounds__(1024) fsw3_dual_cta_h2_kernel(
+__global__ void __launch_bounds__(1024) fsw3_dual_cta_f32_kernel(
     int32_t P,
     const int32_t* __restrict__ pair_q_idx, const int32_t* __restrict__ pair_t_idx,
     const int32_t* __restrict__ pair_q_off, const int32_t* __restrict__ pair_q_len,
@@ -231,8 +235,7 @@ __global__ void __launch_bounds__(1024) fsw3_dual_cta_h2_kernel(
     float* __restrict__ out_evo, float* __restrict__ out_jnt
 ) {
     __shared__ float sh_rvq[20 * 64], sh_b62[20 * 20], sh_m3di[20 * 20];
-    __shared__ float2 sh_we[32], sh_wi[32];
-    __shared__ __half2 sh_wh[32];
+    __shared__ float2 sh_we[32], sh_wi[32], sh_wh[32];
     __shared__ float sh_be[32], sh_bj[32];
     __shared__ int32_t sh_p;
 
@@ -246,10 +249,10 @@ __global__ void __launch_bounds__(1024) fsw3_dual_cta_h2_kernel(
 
     const bool has_tbias = (t_bias_flat != nullptr), rev = (reverse_target != 0);
     float2* my_bnd = bnd_buf + (int64_t)blockIdx.x * (int64_t)max_lq_stride * 2;
-    const __half2 v_zero = __float2half2_rn(0.0f), v_neg = __float2half2_rn(-10000.0f);
-    const __half2 v_go = __floats2half2_rn(go, go_j), v_ge = __floats2half2_rn(ge, ge_j), v_fs = __floats2half2_rn(fs, fs_j);
-    const __half2 v_lge = __hmul2(__half2half2(__int2half_rn(lane)), v_ge);
-    const __half2 v_lp1ge = __hmul2(__half2half2(__int2half_rn(lane + 1)), v_ge);
+    const float2 v_zero = make_float2(0.0f, 0.0f), v_neg = make_float2(-1e9f, -1e9f);
+    const float2 v_go = make_float2(go, go_j), v_ge = make_float2(ge, ge_j), v_fs = make_float2(fs, fs_j);
+    const float2 v_lge = make_float2((float)lane * ge, (float)lane * ge_j);
+    const float2 v_lp1ge = make_float2((float)(lane + 1) * ge, (float)(lane + 1) * ge_j);
 
     while (true) {
         if (tid == 0) sh_p = atomicAdd(cursor, 1);
@@ -266,7 +269,7 @@ __global__ void __launch_bounds__(1024) fsw3_dual_cta_h2_kernel(
             __syncthreads();
             continue;
         }
-        __half2 v_best = v_zero;
+        float2 v_best = v_zero;
         for (int32_t j0 = 0; j0 < Lt; j0 += 1024) {
             const int32_t j = j0 + tid;
             const bool active_j = (j < Lt);
@@ -280,9 +283,9 @@ __global__ void __launch_bounds__(1024) fsw3_dual_cta_h2_kernel(
                 if (has_tbias) t_bi = (float)t_bias_flat[tj] * 0.02f;
             }
             const bool ta_valid = (ta < 20), ta_stop = (ta == 20);
-            __half2 h1 = v_zero, h2 = v_zero, h3 = v_zero, h4 = v_zero;
-            __half2 i1 = v_neg, i2 = v_neg, i3 = v_neg;
-            __half2 bh1 = v_zero, bh2 = v_zero, bh3 = v_zero, bh4 = v_zero;
+            float2 h1 = v_zero, h2 = v_zero, h3 = v_zero, h4 = v_zero;
+            float2 i1 = v_neg, i2 = v_neg, i3 = v_neg;
+            float2 bh1 = v_zero, bh2 = v_zero, bh3 = v_zero, bh4 = v_zero;
             const bool has_prev = (j0 > 0), has_next = (j0 + 1024 < Lt);
 
             for (int32_t i = 0; i < Lq; ++i) {
@@ -292,42 +295,37 @@ __global__ void __launch_bounds__(1024) fsw3_dual_cta_h2_kernel(
                     lane, q_aa_flat[qp], active_j, ta_valid, ta_stop,
                     ta, t3d, r0, r1, r2, r3, t_bi, qp,
                     q_3di_flat, q_alpha_flat, q_bias_flat, q_3di_prof_flat,
-                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, -10000.0f, se, sj
+                    sh_rvq, sh_b62, sh_m3di, has_tbias, stop_pen, -1e9f, se, sj
                 );
-                __half2 v_s = __floats2half2_rn(se, sj);
-                __half2 in_h = v_zero, in_e = v_neg;
-                if (tid == 0 && has_prev) {
-                    float2 hb = my_bnd[i * 2], eb = my_bnd[i * 2 + 1];
-                    in_h = __floats2half2_rn(hb.x, hb.y);
-                    in_e = __floats2half2_rn(eb.x, eb.y);
-                }
-                __half2 pm = v_zero, i_cur = v_neg;
+                float2 v_s = make_float2(se, sj);
+                float2 in_h = v_zero, in_e = v_neg;
+                if (tid == 0 && has_prev) { in_h = my_bnd[i * 2]; in_e = my_bnd[i * 2 + 1]; }
+                float2 pm = v_zero, i_cur = v_neg;
                 if constexpr (QS_STEP == 1) {
-                    __half2 h1_l = __shfl_up_sync(0xffffffffu, h1, 1);
+                    float2 h1_l = _f2_shfl_up(h1, 1);
                     if (lane == 0) h1_l = bh1;
-                    if (i >= 1) { pm = __hmax2(pm, h1_l); i_cur = __hmax2(__hsub2(h1, v_go), __hsub2(i1, v_ge)); }
+                    if (i >= 1) { pm = _f2_max(pm, h1_l); i_cur = _f2_max(_f2_sub(h1, v_go), _f2_sub(i1, v_ge)); }
                 } else {
-                    __half2 h3_l = __shfl_up_sync(0xffffffffu, h3, 1);
-                    __half2 h2_l = __shfl_up_sync(0xffffffffu, h2, 1);
-                    __half2 h4_l = __shfl_up_sync(0xffffffffu, h4, 1);
+                    float2 h3_l = _f2_shfl_up(h3, 1);
+                    float2 h2_l = _f2_shfl_up(h2, 1);
+                    float2 h4_l = _f2_shfl_up(h4, 1);
                     if (lane == 0) { h3_l = bh3; h2_l = bh2; h4_l = bh4; }
-                    if (i >= 3) pm = __hmax2(pm, h3_l);
-                    if (i >= 2) pm = __hmax2(pm, __hsub2(h2_l, v_fs));
-                    if (i >= 4) pm = __hmax2(pm, __hsub2(h4_l, v_fs));
-                    if (i >= 3) i_cur = __hmax2(__hsub2(h3, v_go), __hsub2(i3, v_ge));
+                    if (i >= 3) pm = _f2_max(pm, h3_l);
+                    if (i >= 2) pm = _f2_max(pm, _f2_sub(h2_l, v_fs));
+                    if (i >= 4) pm = _f2_max(pm, _f2_sub(h4_l, v_fs));
+                    if (i >= 3) i_cur = _f2_max(_f2_sub(h3, v_go), _f2_sub(i3, v_ge));
                 }
-                __half2 M_loc = active_j ? __hmax2(v_zero, __hmax2(__hadd2(pm, v_s), i_cur)) : v_zero;
-                __half2 E0_loc = (wid == 0 && has_prev) ? __hmax2(__hsub2(in_h, v_go), __hsub2(in_e, v_ge)) : v_neg;
-                __half2 E_loc = _warp_solve_E_h2(M_loc, E0_loc, lane, v_go, v_ge, v_lge, v_lp1ge);
+                float2 M_loc = active_j ? _f2_max(v_zero, _f2_max(_f2_add(pm, v_s), i_cur)) : v_zero;
+                float2 E0_loc = (wid == 0 && has_prev) ? _f2_max(_f2_sub(in_h, v_go), _f2_sub(in_e, v_ge)) : v_neg;
+                float2 E_loc = _warp_solve_E_f2<COMPUTE_JNT>(M_loc, E0_loc, lane, v_go, v_ge, v_lge, v_lp1ge);
                 if (lane == 31) {
-                    float2 hl = __half22float2(__hmax2(M_loc, E_loc));
-                    float2 el = __half22float2(E_loc);
-                    sh_we[wid] = make_float2(fmaxf(hl.x - go, el.x - ge), fmaxf(hl.y - go_j, el.y - ge_j));
+                    float2 hl = _f2_max(M_loc, E_loc);
+                    sh_we[wid] = make_float2(fmaxf(hl.x - go, E_loc.x - ge), fmaxf(hl.y - go_j, E_loc.y - ge_j));
                 }
                 __syncthreads();
                 if (wid == 0) {
                     float w_ge = 32.0f * ge, w_ge_j = 32.0f * ge_j;
-                    float2 c = (lane == 0) ? make_float2(-1e9f, -1e9f) : sh_we[lane - 1];
+                    float2 c = (lane == 0) ? v_neg : sh_we[lane - 1];
                     float px = c.x + (float)lane * w_ge, py = c.y + (float)lane * w_ge_j;
                     #pragma unroll
                     for (int d = 1; d < 32; d <<= 1) {
@@ -338,27 +336,27 @@ __global__ void __launch_bounds__(1024) fsw3_dual_cta_h2_kernel(
                     sh_wi[lane] = make_float2(px - (float)lane * w_ge, py - (float)lane * w_ge_j);
                 }
                 __syncthreads();
-                __half2 E_cur = E_loc;
+                float2 E_cur = E_loc;
                 if (wid > 0) {
                     float2 wv = sh_wi[wid];
                     float lg = (float)lane * ge, lg_j = (float)lane * ge_j;
-                    E_cur = __hmax2(E_loc, __floats2half2_rn(fmaxf(-10000.0f, wv.x - lg), fmaxf(-10000.0f, wv.y - lg_j)));
+                    E_cur = _f2_max(E_loc, make_float2(fmaxf(-1e9f, wv.x - lg), fmaxf(-1e9f, wv.y - lg_j)));
                 }
-                __half2 h_cur = active_j ? __hmax2(M_loc, E_cur) : v_zero;
-                v_best = __hmax2(v_best, h_cur);
+                float2 h_cur = active_j ? _f2_max(M_loc, E_cur) : v_zero;
+                v_best = _f2_max(v_best, h_cur);
                 if (lane == 31) sh_wh[wid] = h_cur;
                 __syncthreads();
-                __half2 next_bh = (wid == 0) ? in_h : sh_wh[wid - 1];
+                float2 next_bh = (wid == 0) ? in_h : sh_wh[wid - 1];
                 h4 = h3; h3 = h2; h2 = h1; h1 = h_cur;
                 i3 = i2; i2 = i1; i1 = i_cur;
                 if (lane == 0) { bh4 = bh3; bh3 = bh2; bh2 = bh1; bh1 = next_bh; }
-                if (has_next && tid == 1023) { my_bnd[i * 2] = __half22float2(h_cur); my_bnd[i * 2 + 1] = __half22float2(E_cur); }
+                if (has_next && tid == 1023) { my_bnd[i * 2] = h_cur; my_bnd[i * 2 + 1] = E_cur; }
             }
             __syncthreads();
         }
         #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) v_best = __hmax2(v_best, __shfl_down_sync(0xffffffffu, v_best, d));
-        if (lane == 0) { float2 r = __half22float2(v_best); sh_be[wid] = r.x; sh_bj[wid] = r.y; }
+        for (int d = 16; d > 0; d >>= 1) v_best = _f2_max(v_best, _f2_shfl_down(v_best, d));
+        if (lane == 0) { sh_be[wid] = v_best.x; sh_bj[wid] = v_best.y; }
         __syncthreads();
         if (wid == 0) {
             float be = sh_be[lane], bj = sh_bj[lane];
@@ -1329,9 +1327,9 @@ int parallax_cuda_fsw3_dual(
     cudaMemsetAsync(cursor, 0, sizeof(int32_t));
     int key = ((compute_jnt != 0) ? 4 : 0) | ((q_stride == 1) ? 2 : 0) | ((qprof != nullptr) ? 1 : 0);
     if (!use_cta) {
-        #define LD(CJ, QS, HP) fsw3_dual_warp_h2_kernel<CJ, QS, HP><<<n_blocks, 256>>>( \
+        #define LD(CJ, QS, HP) fsw3_dual_warp_f32_kernel<CJ, QS, HP><<<n_blocks, 256>>>( \
             P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi, \
-            (__half2*)bnd_buf, max_lq, cursor, go, ge, fs, stop_pen, go_j, ge_j, fs_j, reverse_target, qprof, oe, oj)
+            (float2*)bnd_buf, max_lq, cursor, go, ge, fs, stop_pen, go_j, ge_j, fs_j, reverse_target, qprof, oe, oj)
         switch (key) {
             case 0: LD(false,3,false); break; case 1: LD(false,3,true); break;
             case 2: LD(false,1,false); break; case 3: LD(false,1,true); break;
@@ -1340,7 +1338,7 @@ int parallax_cuda_fsw3_dual(
         }
         #undef LD
     } else {
-        #define LC(CJ, QS, HP) fsw3_dual_cta_h2_kernel<CJ, QS, HP><<<n_blocks, 1024>>>( \
+        #define LC(CJ, QS, HP) fsw3_dual_cta_f32_kernel<CJ, QS, HP><<<n_blocks, 1024>>>( \
             P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi, \
             (float2*)bnd_buf, max_lq, cursor, go, ge, fs, stop_pen, go_j, ge_j, fs_j, reverse_target, qprof, oe, oj)
         switch (key) {
@@ -1450,6 +1448,6 @@ int parallax_cuda_prefilter_unified(
     return (h_ovf > 0) ? -h_ovf : 0;
 }
 
-int32_t parallax_native_abi_version() { return 10; }
+int32_t parallax_native_abi_version() { return 11; }
 
 } // extern "C"

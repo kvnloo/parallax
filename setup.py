@@ -1,14 +1,35 @@
-"""Setuptools build script compiling portable C++ native library into parallax/_native/."""
+"""Setuptools build script compiling portable C++ (and multi-arch static-cudart CUDA on Linux x86_64) native libraries into parallax/_native/."""
 
 from __future__ import annotations
 import os
+import platform
+import shutil
+import subprocess
 import sys
+from pathlib import Path
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
 
+def _find_nvcc() -> str | None:
+    nv = shutil.which("nvcc")
+    if nv:
+        return nv
+    for env_k in ("CUDA_HOME", "CUDA_PATH"):
+        v = os.environ.get(env_k)
+        if v:
+            cand = Path(v) / "bin" / "nvcc"
+            if cand.is_file():
+                return str(cand)
+    for sp in sys.path:
+        cand = Path(sp) / "nvidia" / "cuda_nvcc" / "bin" / "nvcc"
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
 class ParallaxBuildExt(build_ext):
-    """Compile parallax_fast.cpp as a plain C-ABI shared library (no PyInit_* symbol)."""
+    """Compile parallax_fast.cpp (and optionally multi-arch static-cudart fsw3_dual_cuda.cu) as plain C-ABI shared libraries."""
 
     def get_ext_filename(self, fullname: str) -> str:
         norm = fullname.replace("\\", "/").replace(".", "/")
@@ -31,6 +52,50 @@ class ParallaxBuildExt(build_ext):
         if ext.name == "parallax._native.libparallax_fast":
             return []
         return super().get_export_symbols(ext)
+
+    def run(self):
+        super().run()
+        self._maybe_build_cuda_lib()
+
+    def _maybe_build_cuda_lib(self):
+        if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"):
+            return
+        if os.environ.get("PARALLAX_SKIP_CUDA_BUILD") == "1":
+            return
+        require_cuda = os.environ.get("PARALLAX_REQUIRE_CUDA") == "1"
+        nvcc = _find_nvcc()
+        if not nvcc:
+            if require_cuda:
+                raise RuntimeError("PARALLAX_REQUIRE_CUDA=1 but nvcc was not found")
+            return
+        cu_src = Path(__file__).parent / "src" / "parallax" / "csrc" / "fsw3_dual_cuda.cu"
+        if not cu_src.is_file():
+            return
+        base = self.build_lib if not self.inplace else self.get_finalized_command("build_py").get_package_dir("parallax._native")
+        out_so = Path(base) / ("parallax/_native/libparallax_cuda.so" if not self.inplace else "libparallax_cuda.so")
+        out_so.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            nvcc, "-O3", "-cudart", "static", "-Xcompiler", "-fPIC", "-shared", "-std=c++17",
+            "-gencode", "arch=compute_75,code=sm_75",
+            "-gencode", "arch=compute_80,code=sm_80",
+            "-gencode", "arch=compute_86,code=sm_86",
+            "-gencode", "arch=compute_89,code=sm_89",
+            "-gencode", "arch=compute_90,code=sm_90",
+            "-gencode", "arch=compute_80,code=compute_80",
+            str(cu_src), "-o", str(out_so),
+        ]
+        for sp in sys.path:
+            inc = Path(sp) / "nvidia" / "cuda_runtime" / "include"
+            lib = Path(sp) / "nvidia" / "cuda_runtime" / "lib"
+            if inc.is_dir():
+                cmd.insert(1, f"-I{inc}")
+            if lib.is_dir():
+                cmd.insert(1, f"-L{lib}")
+        try:
+            subprocess.check_call(cmd)
+        except Exception:
+            if require_cuda:
+                raise
 
     def build_extension(self, ext):
         require_native = (
@@ -65,12 +130,9 @@ def _make_extensions() -> list[Extension]:
     if sys.platform == "win32":
         return []
     if sys.platform == "darwin":
-        # Portable Apple Silicon / Intel build without hard libomp dependency
-        # (avoids PyTorch/Numba libomp.dylib conflicts; optional `parallax build-native` adds libomp).
         compile_args = ["-O3", "-fPIC", "-std=c++17"]
         link_args: list[str] = []
     else:
-        # Portable Linux x86_64 / aarch64 OpenMP build (no -march=native; auditwheel bundles libgomp).
         compile_args = ["-O3", "-fPIC", "-fopenmp", "-std=c++17"]
         link_args = ["-fopenmp"]
     return [

@@ -7,6 +7,7 @@ encoding via length-balanced multi-worker thread sharding with deterministic FP3
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -255,7 +256,7 @@ class FastESM3DiRunner:
                 return s3di_top1, s3di_top2, conf, pssm_list, ret_p, prof_list
             return s3di_top1, s3di_top2, conf, pssm_list, ret_p
 
-        windows.sort(key=lambda x: len(x[3]))
+        windows.sort(key=lambda x: (len(x[3]), hashlib.blake2b(x[3].tobytes(), digest_size=8).digest()))
         max_tok = 48000 if self._is_cuda else 4096
         max_bs = 256 if self._is_cuda else 16
         batches, cur, max_l = [], [], 0

@@ -1,21 +1,32 @@
 """Shared ABI-checked native library loader for PARALLAX.
 
-Search order for the CPU C++ library (ABI v10):
+Search order for the CPU C++ library (ABI v11):
   1. User-compiled `parallax build-native` binary in `parallax/` (enables local AVX-512 / custom OpenMP).
   2. Precompiled portable binary bundled in the wheel at `parallax/_native/`.
+
+Search order for the CUDA native library (ABI v11, exact float32 DP):
+  1. User-compiled `parallax build-native --cuda-arch auto` binary in `parallax/libparallax_cuda.so`.
+  2. Precompiled multi-arch static-cudart binary bundled in Linux x86_64 wheels at `parallax/_native/libparallax_cuda.so`.
+  3. Cached one-time host JIT build in `~/.cache/parallax/native/` when `nvcc` is available on a CUDA host.
 Stale binaries from older releases (mismatched `parallax_native_abi_version`) are safely skipped.
 """
 
 from __future__ import annotations
 import ctypes
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 10
+NATIVE_ABI_VERSION = 11
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None
 _CPU_TRIED = False
+_CACHED_CUDA_LIB: ctypes.CDLL | None = None
+_CACHED_CUDA_PATH: Path | None = None
+_CUDA_TRIED = False
 
 
 def check_native_abi(lib: ctypes.CDLL, expected: int = NATIVE_ABI_VERSION) -> bool:
@@ -29,10 +40,8 @@ def check_native_abi(lib: ctypes.CDLL, expected: int = NATIVE_ABI_VERSION) -> bo
 def candidate_cpu_lib_paths() -> list[Path]:
     names = ("libparallax_fast.dylib", "libparallax_fast.so") if sys.platform == "darwin" else ("libparallax_fast.so",)
     paths: list[Path] = []
-    # 1. User-compiled build-native library next to parallax/*.py
     for nm in names:
         paths.append(_PKG_DIR / nm)
-    # 2. Precompiled portable library bundled inside the wheel at parallax/_native/
     native_dir = _PKG_DIR / "_native"
     for nm in names:
         paths.append(native_dir / nm)
@@ -54,7 +63,14 @@ def load_native_cpu_lib() -> ctypes.CDLL | None:
             continue
         try:
             cand = ctypes.CDLL(str(p))
-            if check_native_abi(cand) and hasattr(cand, "fsw3_dual_int16_avx512") and hasattr(cand, "prefilter_unified_cpp") and hasattr(cand, "solve_joint_product_mgf_ya_cpp") and hasattr(cand, "fsw3_dual_fp32_scalar_cpp") and hasattr(cand, "build_block_seed_csr_cpp"):
+            if (
+                check_native_abi(cand)
+                and hasattr(cand, "fsw3_dual_int16_avx512")
+                and hasattr(cand, "prefilter_unified_cpp")
+                and hasattr(cand, "solve_joint_product_mgf_ya_cpp")
+                and hasattr(cand, "fsw3_dual_fp32_scalar_cpp")
+                and hasattr(cand, "build_block_seed_csr_cpp")
+            ):
                 _CACHED_CPU_LIB = cand
                 _CACHED_CPU_PATH = p
                 return cand
@@ -66,3 +82,115 @@ def load_native_cpu_lib() -> ctypes.CDLL | None:
 def loaded_cpu_lib_path() -> Path | None:
     load_native_cpu_lib()
     return _CACHED_CPU_PATH
+
+
+def _native_cache_dir() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / "parallax" / "native"
+
+
+def _find_nvcc() -> str | None:
+    nv = shutil.which("nvcc")
+    if nv:
+        return nv
+    for env_k in ("CUDA_HOME", "CUDA_PATH"):
+        v = os.environ.get(env_k)
+        if v:
+            cand = Path(v) / "bin" / "nvcc"
+            if cand.is_file():
+                return str(cand)
+    # Check nvidia-cuda-nvcc pip package layout inside current Python env
+    for sp in sys.path:
+        cand = Path(sp) / "nvidia" / "cuda_nvcc" / "bin" / "nvcc"
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def candidate_cuda_lib_paths() -> list[Path]:
+    paths: list[Path] = [_PKG_DIR / "libparallax_cuda.so", _PKG_DIR / "_native" / "libparallax_cuda.so"]
+    native_dir = _PKG_DIR / "_native"
+    if native_dir.is_dir():
+        for p in sorted(native_dir.glob("libparallax_cuda*.so")):
+            if p not in paths:
+                paths.append(p)
+    return paths
+
+
+def _try_auto_jit_cuda_lib(major: int, minor: int) -> Path | None:
+    if os.environ.get("PARALLAX_NO_AUTO_CUDA") == "1":
+        return None
+    cu_src = _PKG_DIR / "csrc" / "fsw3_dual_cuda.cu"
+    if not cu_src.is_file():
+        return None
+    cache_so = _native_cache_dir() / f"libparallax_cuda_abi{NATIVE_ABI_VERSION}_sm{major}{minor}.so"
+    if cache_so.is_file():
+        return cache_so
+    nvcc = _find_nvcc()
+    if not nvcc:
+        return None
+    try:
+        cache_so.parent.mkdir(parents=True, exist_ok=True)
+        tmp_so = cache_so.with_name(f".{cache_so.name}.{os.getpid()}.tmp")
+        cmd = [
+            nvcc, "-O3", "-cudart", "static", "-Xcompiler", "-fPIC", "-shared", "-std=c++17",
+            f"-arch=sm_{major}{minor}", str(cu_src), "-o", str(tmp_so),
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180, check=False)
+        if res.returncode == 0 and tmp_so.is_file():
+            os.replace(tmp_so, cache_so)
+            return cache_so
+        tmp_so.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return None
+
+
+def load_native_cuda_lib() -> ctypes.CDLL | None:
+    global _CACHED_CUDA_LIB, _CACHED_CUDA_PATH, _CUDA_TRIED
+    if _CUDA_TRIED:
+        return _CACHED_CUDA_LIB
+    _CUDA_TRIED = True
+    if os.environ.get("PARALLAX_DISABLE_CUDA_NATIVE") == "1":
+        return None
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        major, minor = torch.cuda.get_device_capability(0)
+    except Exception:
+        return None
+
+    cands = candidate_cuda_lib_paths()
+    cache_so = _native_cache_dir() / f"libparallax_cuda_abi{NATIVE_ABI_VERSION}_sm{major}{minor}.so"
+    if cache_so.is_file() and cache_so not in cands:
+        cands.append(cache_so)
+
+    for p in cands:
+        if not p.exists():
+            continue
+        try:
+            cand = ctypes.CDLL(str(p))
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual"):
+                _CACHED_CUDA_LIB = cand
+                _CACHED_CUDA_PATH = p
+                return cand
+        except OSError:
+            continue
+
+    jit_p = _try_auto_jit_cuda_lib(major, minor)
+    if jit_p is not None and jit_p.is_file():
+        try:
+            cand = ctypes.CDLL(str(jit_p))
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual"):
+                _CACHED_CUDA_LIB = cand
+                _CACHED_CUDA_PATH = jit_p
+                return cand
+        except OSError:
+            pass
+    return None
+
+
+def loaded_cuda_lib_path() -> Path | None:
+    load_native_cuda_lib()
+    return _CACHED_CUDA_PATH

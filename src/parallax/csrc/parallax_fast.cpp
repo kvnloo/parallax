@@ -55,7 +55,12 @@ static inline void _parallax_parallel_chunks(int32_t n_items, int32_t chunk, Wor
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 10; }
+int32_t parallax_native_abi_version() { return 11; }
+#if defined(__AVX512BW__) || defined(__AVX2__)
+int32_t parallax_cpu_dp_is_int16() { return 1; }
+#else
+int32_t parallax_cpu_dp_is_int16() { return 0; }
+#endif
 
 // =============================================================================
 // 1. 32-WIDE AVX-512 INT16 (OR PORTABLE OPENMP) FUSED DUAL-CHANNEL 3-PHASE FSW DP

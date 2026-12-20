@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.10.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.10.1)
+[![Release](https://img.shields.io/badge/release-v0.10.2-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.10.2)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** (no dataset-specific tuning or sensitivity tiers) three-phase structural–evolutionary sequence aligner supporting **`blastx`** (DNA/RNA → protein), **`blastp`** (protein → protein), **`tblastn`** (protein → DNA/RNA), and **`tblastx`** (DNA/RNA → DNA/RNA). It writes standard 12-column BLAST tabular (`outfmt 6`) or extended output from a single unified configuration.
@@ -23,30 +23,32 @@ pip install parallax-align
 ---
 
 
-## Known issues (0.10.1)
+## Fixed in 0.10.2 (root-cause patch over 0.10.1)
 
-- **Target-database order dependence:** Query-order shuffle (`pair_jaccard` = 1.0, 0 of 780 drift) and query-side GPU padding (`pair_jaccard` = 1.0, 0 of 204 drift) are exact, but shuffling 5,000 CATH40 target sequences flips 5 hits at E <= 1e-3 (`pair_jaccard` = 0.993622) and drifts bitscores/E-values on 13 of 779 shared pairs (up to 1.5 bits, 0.468 log10 E-value).
-- **Anti-conservative E-values on reversed targets (role-swap null):** Forward nulls against decoy-free CATH40 (34,353 targets) and 558k Swiss-Prot (`0/500`) stay conservative (`dinuc` 0/2,000, `lowcomp` 0/1,000, reversed `blastp` 0/2,000, reversed `blastx` 2/2,000 at E <= 1e-3). However, with 1,000 real CATH40 queries against 2,000 reversed Swiss-Prot targets at E <= 0.1, `blastp` calls **202 of 1,000** (20.2%, 2.12× nominal 9.52%; CUDA-native 205/1,000; 3/1,000 at 1e-3, 1/1,000 at 1e-5) vs. DIAMOND 26/1,000 (0/0) and MMseqs2 42/1,000 (1/0); `blastx` calls **143 of 1,000** at 1e-1 (3/1,000 at 1e-3, 1/1,000 at 1e-5) vs. DIAMOND 50/1,000 (0/0) and MMseqs2 152/1,000 (4/0).
-- **Stock PyPI wheel speed & CPU-vs-CUDA score drift:** The precompiled wheel from `pip install parallax-align` ships portable CPU DP without CUDA kernels; on H100 + 32 CPUs it timed out past 25 minutes (1,509.6 s) on 2,317 *Sulfolobus* queries vs. 558,661 Swiss-Prot targets (200-query subset: 105.62 s = 1.89 q/s). To get the documented speed, run **`parallax build-native --cuda-arch auto`** (5.6× faster on 200q at 18.87 s; all 2,317 queries finish in 53.16 s = 43.6 q/s, including startup). On the 200-query subset, discovery rate is identical (139/200 = 0.6950), but stock CPU and CUDA-native scores differ on **21,267 of 21,581** shared pairs at E <= 1e-5 (98.5%, 62 hit flips, `pair_jaccard` = 0.997135, up to +3.2 bits higher on CUDA at identical alignment lengths, max |delta log10 E| = 0.973).
+- **Target-order & multi-block invariance:** Global hash-first canonical sorting and zero-RNG float64 PQ yield 0 flips and 0 drifted scores across 1-block (12/12 files identical), 4-block (39/39 files; 107,785 `blastx` and 27,362 `blastp` pairs at E ≤ 10), `encode_chunk` 512 vs 8,192, and a 265M AA 2-block reversed Swiss-Prot decoy database (21/21 files identical; 0 flips vs 251/214 in 0.10.1).
+- **CPU-vs-CUDA float32 parity:** CUDA DP kernels compute exact float32, and AVX2/AVX-512 `int16` builds rescore candidates and Layer-3 reverse alignments in float32. On 200 *Sulfolobus* queries vs 558k Swiss-Prot (E ≤ 1e-5), flips drop from 62 to 0 with 0.0 bits max delta on both portable and AVX2 native builds.
+- **Bundled CUDA wheel:** Linux x86_64 wheels bundle a multi-arch static-cudart CUDA library (`sm_75`–`sm_90` + PTX) plus one-time `nvcc` JIT fallback. All 2,317 *Sulfolobus* queries vs 558k Swiss-Prot finish in 43.4 s in-house (53.3 q/s; 0.10.1 stock wheel timed out at 1,509.6 s); in matched 3-repeat 32-thread pack CLI runs on the same host, the 0.10.2 wheel takes 61.3 s vs. 57.4 s for 0.10.1 `build-native` (+6.8%).
+- **Bidirectional & role-swap calibration (conservative E-values):** `calibrate_alp` fits all-pairs unfiltered Swiss-Prot via upper-half conditional Gumbel MLE (`alp_dual_v102.json`, auto-upgrading 0.10.1 caches). CATH40 role-swap FPs at E ≤ 0.1 drop 194 → 30 (`blastp`, 1/1 at 1e-3/1e-5) and 145 → 44 (`blastx`, 2/1); forward nulls drop to 29/2,000 (`blastp`) and 52/2,000 (`blastx`).
+- **Conservative E-value behavior at fixed cutoffs:** Standard forward reversed and shuffled nulls now fire at 0.07–0.24× of the nominal rate (0.27× on CATH40 `blastx` reversed null) (0 of 11 standard nulls sit inside 0.5–2.0×) and role-swapped nulls up to 0.61×. A fixed threshold such as E ≤ 1e-3 therefore behaves stricter than nominal, trading small fixed-cutoff recall losses on short reads, frameshifts, and CDS discovery for zero decoys across all five CATH40 tasks.
 
 ## Benchmarks at a Glance
 
-![PARALLAX v0.10.0 Master Benchmarks](figures/fig_master_benchmarks_v010.png)
+![PARALLAX v0.10.2 Master Benchmarks](figures/fig_master_benchmarks_v0102.png)
 
-PARALLAX v0.10.0 ran on 1× NVIDIA H100 80GB GPU + 32 CPU threads (AMD EPYC Zen 3, AVX2) using its single unified default.
+PARALLAX v0.10.2 ran on 1× NVIDIA H100 80GB GPU + 32 CPU threads (AMD EPYC Zen 3, AVX2) using its single unified default.
 
 **DIAMOND 2.2.9**, **MMseqs2 15-6f452**, and **NCBI BLAST+ 2.17.0** ran on 32 CPU threads; **Foldseek-ProstT5** (`blastp` only) ran on 1× H100 GPU and 32 CPU threads. Every value comes from the [benchmark results JSON](benchmarks/scorecard.json).
 
-| Benchmark | DIAMOND `--ultra` (32 CPU threads) | DIAMOND `--ultra -F 15` (32 CPU threads) | MMseqs2 `-s 7.5` (32 CPU threads) | NCBI `blastx` (32 CPU threads) | **PARALLAX v0.10.0** (1× H100 GPU + 32 CPU threads) |
+| Benchmark | DIAMOND `--ultra` (32 CPU threads) | DIAMOND `--ultra -F 15` (32 CPU threads) | MMseqs2 `-s 7.5` (32 CPU threads) | NCBI `blastx` (32 CPU threads) | **PARALLAX v0.10.2** (1× H100 GPU + 32 CPU threads) |
 |---|---:|---:|---:|---:|---:|
-| **Held-Out SCOPe40 `blastx` (251 folds): Fam / SF / Fold** | 0.407 / 0.204 / 0.0003 | 0.432 / 0.220 / 0.0006 | 0.365 / 0.176 / 0.0005 | 0.408 / 0.202 / 0.0006 | **0.736 / 0.517 / 0.0424** |
-| **Held-Out SCOPe40 `blastp` (251 folds): Fam / SF / Fold (Time)** | 0.405 / 0.201 / 0.0003 (3.49 s) | — | 0.381 / 0.182 / 0.0006 (1.54 s) | — | **0.761 / 0.543 / 0.0511 (1.82 s, 548.5 q/s)** *(Foldseek-ProstT5: 0.856 / 0.672 / 0.091, 30/3 decoys, ~11 s on 1× H100 GPU; 458 s on 32 CPU threads)* |
-| **Short Reads 150 bp Top-1 SF (Dev / Blind-1)** | 0.569 / 0.577 | 0.575 / 0.580 | 0.549 / 0.597 | 0.581 / 0.620 | **0.646 / 0.695** (F1@1e-3 **0.626 / 0.658** at **100.0% precision**) |
-| **Long Frameshifts 2% indel (Dev / Blind-1): Non-Self SF · Cov** | 0.385 / 0.420 · 0.657 / 0.651 | 0.593 / 0.602 · 0.994 / 0.993 | 0.398 / 0.408 · 0.881 / 0.875 | 0.430 / 0.455 · 0.833 / 0.846 | **0.660 / 0.662** · **0.997 / 0.997** (**0.00% FP**) |
-| **Viral Fossils (Dev / Blind-2 Chr III): AUPRC · FP/Mb · Cov** | 0.943 / 0.760 · 0.00 · 0.591 / 0.550 | 1.000 / 0.880 · 0.00 · 0.968 / 0.818 | 0.844 / 0.799 · 0.00 · 0.601 / 0.599 | 0.973 / 0.880 · 0.00 · 0.622 / 0.607 | **1.0000 / 0.9555 · 0.000 · 0.985 / 0.861** |
-| **5,000-Query Adversarial Null (E ≤ 1e-1 / 1e-3 / 1e-5)** | 0.72% / 0.00% / 0.00% | 3.06% / 0.00% / 0.00% | 1.48% / 0.00% / 0.00% | 2.22% / 0.00% / 0.00% | 1.46% / 0.00% / 0.00% *(nom. 9.52%)* |
-| **571k Swiss-Prot (570,865 targets, 10,000q) Speed · Index Disk** | 203.6 q/s · — | 124.0 q/s · — | 232.9 q/s · — | 21.4 q/s *(500q)* · — | **222.6 q/s (3.0× v0.9.0) · 1.085 GB** |
-| **Real Genes: Blind-3 *S. pombe* / Blind-4 Viral (Disc@1e-5 · Qcov)** | 0.608 · 0.727 / 0.802 · 0.825 | 0.630 · 0.762 / 0.806 · 0.835 | 0.600 · 0.750 / 0.806 · 0.828 | — / — | 0.613 · **0.776** / 0.802 · **0.843** (#1 coverage on both) |
+| **Held-Out SCOPe40 `blastx` (251 folds): Fam / SF / Fold** | 0.407 / 0.204 / 0.0003 | 0.432 / 0.220 / 0.0006 | 0.365 / 0.176 / 0.0005 | 0.408 / 0.202 / 0.0006 | **0.736 / 0.517 / 0.0413** |
+| **Held-Out SCOPe40 `blastp` (251 folds): Fam / SF / Fold (Time)** | 0.405 / 0.201 / 0.0003 (3.49 s) | — | 0.381 / 0.182 / 0.0006 (1.54 s) | — | **0.764 / 0.544 / 0.0509 (1.35 s)** *(Foldseek-ProstT5: 0.856 / 0.672 / 0.091, 30/3 decoys, ~11 s on 1× H100 GPU; 458 s on 32 CPU threads)* |
+| **Short Reads 150 bp Top-1 SF (Dev / Blind-1)** | 0.569 / 0.577 | 0.575 / 0.580 | 0.549 / 0.597 | 0.581 / 0.620 | **0.643 / 0.689** (F1@1e-3 0.614 / 0.643 at **100.0% precision**) |
+| **Long Frameshifts 2% indel (Dev / Blind-1): Non-Self SF · Cov** | 0.385 / 0.420 · 0.657 / 0.651 | 0.593 / 0.602 · 0.994 / 0.993 | 0.398 / 0.408 · 0.881 / 0.875 | 0.430 / 0.455 · 0.833 / 0.846 | **0.655 / 0.652** · **0.997 / 0.997** (**0.00% FP**) |
+| **Viral Fossils (Dev / Blind-2 Chr III): AUPRC · FP/Mb · Cov** | 0.943 / 0.760 · 0.00 · 0.591 / 0.550 | 1.000 / 0.880 · 0.00 · 0.968 / 0.818 | 0.844 / 0.799 · 0.00 · 0.601 / 0.599 | 0.973 / 0.880 · 0.00 · 0.622 / 0.607 | **1.0000 / 0.9819 · 0.000 · 0.986 / 0.977** |
+| **5,000-Query Adversarial Null (E ≤ 1e-1 / 1e-3 / 1e-5)** | 0.72% / 0.00% / 0.00% | 3.06% / 0.00% / 0.00% | 1.48% / 0.00% / 0.00% | 2.22% / 0.00% / 0.00% | 0.46% / 0.00% / 0.00% *(nom. 9.52%)* |
+| **571k Swiss-Prot (570,865 targets, 10,000q) Speed · Index Disk** | 203.6 q/s · — | 124.0 q/s · — | 232.9 q/s · — | 21.4 q/s *(500q)* · — | 209.3 q/s · **1.085 GB** |
+| **Real Genes: Blind-3 *S. pombe* / Blind-4 Viral (Disc@1e-5 · Qcov)** | 0.608 · 0.727 / 0.802 · 0.825 | 0.630 · 0.762 / 0.806 · 0.835 | 0.600 · 0.750 / 0.806 · 0.828 | — / — | 0.611 · **0.777** / 0.802 · **0.843** (#1 coverage on both) |
 
 ---
 
@@ -57,7 +59,7 @@ PARALLAX v0.10.0 ran on 1× NVIDIA H100 80GB GPU + 32 CPU threads (AMD EPYC Zen 
 - **Pinsker-Scaled Hard-3Di Prefilter:** Weights hard-argmax prefilter residues by 0.58 × sqrt(q_conf) while keeping constant 0.58 in Bayesian soft-3Di DP, recovering frameshifted candidates evicted in v0.9.0 with negligible overhead.
 - **Dual-Channel Gaps & Per-Target Area:** Pairs joint penalties 2.4 / 0.35 / 2.4 with evolutionary 3.8 / 0.55 / 3.8 and per-target Bonferroni edge-corrected search areas (also used in `tblastn`/`tblastx`). Dev 0.5% / 2.0% / 5.0% indel non-self SF reaches 0.752 / 0.660 / 0.442, and Blind-1 2.0% reaches 0.662 (all 0.00% FP).
 - **Stronger Intact-Protein Retrieval:** Enables the existing PQ-60 dense prefilter by default in `blastp` (keeping `blastx` sparse-only). Blind-1 `blastp` SF rises from 0.485 to 0.543 (+5.8 pp; Fold +74%) in 1.82 s on 1× H100 GPU with 2/0 decoys.
-- **Zero-Rebuild Indexes & Bundled Calibration:** Existing v0.8.0/v0.9.0 `.pxdb` indexes and `esm3di.pt` weights load unchanged. Native ABI and `scoring_version` advance to 10; `alp_dual_v10.json` is bundled and auto-staged into the default cache with no re-download.
+- **Zero-Rebuild Indexes & Bundled Calibration:** Existing v0.8.0/v0.9.0 `.pxdb` indexes and `esm3di.pt` weights load unchanged. Native ABI advances to 11 (`scoring_version = 10`); `alp_dual_v102.json` is bundled and auto-staged into the default cache with no re-download.
 
 ---
 
@@ -68,13 +70,13 @@ Precompiled binary wheels on PyPI ship a portable multi-core C++ shared library 
 ```bash
 pip install parallax-align
 
-# Required for documented GPU/proteome-scale speed (PyPI wheels ship portable CPU DP without CUDA kernels; see Known issues):
+# Optional: compile host AVX-512 or custom CUDA arch locally (Linux x86_64 wheels now bundle portable C++ and multi-arch CUDA kernels):
 parallax build-native --cuda-arch auto
 ```
 
 Pretrained MIT-licensed weights (~125 MB, including bundled `esm_config.json` and dual `blastx`/`blastp` `alp_dual.json`) download once with SHA-256 verification and load **100% offline**.
 
-When using the default cache (`model_dir=None`), PARALLAX auto-stages the bundled v0.10.0 `alp_dual_v10.json` without re-downloading the weights. For explicit custom `--model-dir` folders holding a v0.9.0 `alp_dual.json`, run `parallax.calibrate_alp(..., save_to_model_dir=True)`.
+When using the default cache (`model_dir=None`), PARALLAX auto-stages the bundled v0.10.2 `alp_dual_v102.json` without re-downloading weights. For explicit custom `--model-dir` folders holding an older `alp_dual.json`, run `parallax.calibrate_alp(..., save_to_model_dir=True)`.
 
 ### Command-Line Interface
 
@@ -117,7 +119,7 @@ hits_tx = parallax.tblastx("queries.fna", "subjects.fna", out_tsv="hits_tx.tsv")
 
 1. **Single-Pass Structural–Evolutionary Encoding (`esm3di.py`):** A distilled 35M-parameter ESM-2 backbone (MIT weights, offline `EsmConfig`) predicts per-residue 20-state 3Di posteriors, Bayesian-marginalized 3Di log-odds profiles (`int8`, 1/16 nat), and evolutionary PSSM residuals (`0.5 * p_BLOSUM62 + 0.5 * p_ESM`) quantized into 2 B/res RVQ-4×16 codes. Unused PSSM heads are skipped during search.
 2. **Block-Sharded `mmap` v2 Index (`engine.py`, `quantize.py`):** Each block (default 250M AA) stores 5 B/res hot DP arrays (`t_aa`, `t_3di`, `t_rvq`, `t_bias`) plus optional 60 B/target PQ-60 embeddings, with zero persistent CSR storage on disk.
-3. **Transient DB-Scaled Seeding (`prefilter.py`, `fsw3_dual_cuda.cu`, `parallax_fast.cpp`):** Builds 4 spaced M11 + 2 3Di CSR tables transiently in parallel C++ with `uint32` positions under `n_aa / |Sigma|^w <= 256`. Hard-3Di prefiltering weights query residues by 0.58 × sqrt(q_conf) and runs the same 2-pass prefilter accumulator on GPU CUDA (note: query order is invariant, while full search output shows minor target-order dependence; see Known issues) (packed `uint32` targets, L2-resident multi-CTA batching), C++, and Numba.
+3. **Transient DB-Scaled Seeding (`prefilter.py`, `fsw3_dual_cuda.cu`, `parallax_fast.cpp`):** Builds 4 spaced M11 + 2 3Di CSR tables transiently in parallel C++ with `uint32` positions under `n_aa / |Sigma|^w <= 256`. Hard-3Di prefiltering weights query residues by 0.58 × sqrt(q_conf) and runs the same 2-pass prefilter accumulator on GPU CUDA (packed `uint32` targets, L2-resident multi-CTA batching), C++, and Numba.
 4. **Native Frameshift DP & Chaining (`dp.py`, `engine.py`):** Runs dual-channel Gotoh Smith-Waterman in `q_stride = 3` (`blastx`) or `q_stride = 1` (`blastp`) with constant 0.58 structural weight, Bayesian soft-3Di profiles, and separate `(go, ge, fs)` for evolutionary 3.8 / 0.55 / 3.8 and joint 2.4 / 0.35 / 2.4 channels. Saturated pairs rescore in exact `float32`; collinear hits chain via batched Griewank-checkpointed traceback.
 5. **Continuous 3-Layer Statistical Calibration (`evalue.py`):** Combines smooth per-target Bonferroni edge correction `N_db * L_eff(Q) * L_eff(T_i)`, variance-debiased per-window Bartlett autocorrelation `tau_LR`, ungated Yu–Altschul and top-1-3Di Product-MGF compositional adjustment, and reflected-window reverse-target null subtraction in a monotone two-stage cascade.
 
@@ -135,11 +137,11 @@ PARALLAX requires zero dataset-specific tuning knobs, while retaining the follow
 | **3Di Comp-Bias** | `scale`, `half_win`, `global_bg` | 0.95, 20, -0.60 | Local query/target 3Di background subtraction along each reading frame |
 | **Windowing** | `WINDOW_SIZE_NT`, `WINDOW_STEP_NT` | 1050 nt, 525 nt | Uniform tiling matching the transformer context window |
 | **Block Indexing** | `DEFAULT_BLOCK_AA_LIMIT`, `PQ_M`, `PQ_K` | 250M AA, 60, 256 | Bounds block hot DP store to ~1.25 GB; PQ-60 is on by default in `blastp` only |
-| **Seed Load Law** | `_TARGET_SEED_BUCKET_LOAD`, `max_df` | 256, clip(n_aa // 40000, 4096, 2M) | Uniform `n_aa / |Sigma|^w <= 256` rule across M11 and 3Di; dead buckets skipped in Pass 0 |
+| **Seed Load Law** | `_TARGET_SEED_BUCKET_LOAD`, `max_df` | 256, clip(n_aa // 40000, 4096, 2M) | Uniform `n_aa / \|Sigma\|^w <= 256` rule across M11 and 3Di; dead buckets skipped in Pass 0 |
 | **Prefilter** | `SPARSE_TOP_K`, `DENSE_TOP_K`, `min_u`, `xdrop`, `b1_min`, `b2_blend`, `ext_thr` | 128, 48, 4.2, 5.5, 2.8, 0.65·b2²/(b2+2.8), min(evalue, 1e-3) | Order-independent 2-pass sparse retrieval with one-shot extension; frame-aware `diag_nt` in `blastx` |
 | **Chaining & Modes** | `max_span_nt`, `max_q_gap_nt`, `min_t_gap_aa`, `max_diag_diff_aa`, `overlap`, `tblast*` | 15000, 360, -60, 120, 0.50, 1.1 / 1.2 / 5000 | Collinear multi-window chaining, non-overlapping multi-HSP dedup, and `tblastn`/`tblastx` bounds |
-| **FP32 Rescore** | GPU `fp16` / CPU `int16` thresholds | 480.0 / 900.0 nats | Automatic exact `float32` rescoring before half-precision quantization or `int16` saturation |
-| **Calibration** | `H_B62`, `pseudocounts`, `ya_floor`, `lam_floor`, `lam_rev_floor`, `jnt_floor`, `tau_weights` | 0.3863, 10.0, 0.05, 0.08, 0.10, 0.30, 2.05 / 2.5 / 14.0 | Analytical entropy (`H_joint` from empirical `bg3`); untrimmed Q50/Q90 Gumbel fit; calibration caps 64 / 400 / 600 / 2,000 / 512 / 1,000 |
+| **FP32 Rescore** | AVX2 / AVX-512 `int16` rescore envelope | `lam * L / 64` | Empirical `int16` quantization envelope (3.6× safety margin over measured drift); GPU DP & portable CPU run native `float32` |
+| **Calibration** | `H_B62`, `pseudocounts`, `ya_floor`, `lam_floor`, `lam_rev_floor`, `jnt_floor`, `tau_weights` | 0.3863, 10.0, 0.05, 0.08, 0.10, 0.30, 2.05 / 2.5 / 14.0 | Analytical entropy (`H_joint` from empirical `bg3`); exact upper-half (`U >= Q50`) conditional Gumbel MLE on all-pairs unfiltered Swiss-Prot |
 | **GPU Runtime** | `s_win`, CTA-1024 threshold, `max_fin`, VRAM margins (DP / CSR) | clamp(L2 // (6×N×12), 1, 64), Lt > 4,096, 65,536, +2 GiB / +3 GiB | Hardware occupancy, finalist-overflow, and OOM guards; C++ MGF exp-factor crossover at nv = 84 |
 
 </details>
@@ -148,58 +150,64 @@ PARALLAX requires zero dataset-specific tuning knobs, while retaining the follow
 
 ## Benchmarks
 
-Every number below is read directly from the [benchmark results JSON](benchmarks/scorecard.json). Hardware tags are stated per column: PARALLAX v0.10.0 ran on 1× NVIDIA H100 80GB GPU + 32 CPU threads (AMD EPYC Zen 3, AVX2); DIAMOND, MMseqs2, and NCBI BLAST+ ran on 32 CPU threads; Foldseek-ProstT5 is reported for both 1× H100 GPU and 32 CPU threads.
+Every number below is read directly from the [benchmark results JSON](benchmarks/scorecard.json). Hardware tags are stated per column: PARALLAX v0.10.2 ran on 1× NVIDIA H100 80GB GPU + 32 CPU threads (AMD EPYC Zen 3, AVX2); DIAMOND, MMseqs2, and NCBI BLAST+ ran on 32 CPU threads; Foldseek-ProstT5 is reported for both 1× H100 GPU and 32 CPU threads.
 
 
-### Independent Open Benchmark (v0.10.1, Audited)
+### Independent Open Benchmark (v0.10.2, Frozen Eval Pack)
 
-On 11 independent open datasets (`parallax-align==0.10.1` from PyPI; stock wheel on structural tasks, `parallax build-native --cuda-arch auto` on 558k Swiss-Prot tasks; tie tolerance 0.005):
+On the 9 frozen open-tier datasets (`parallax-align==0.10.2` bundled-CUDA wheel, `--threads 16`; incumbents on 32 CPU threads or 1× H100 GPU; tie tolerance 0.005):
 
-| Comparison | N | W / T / L | PARALLAX 0.10.1 | Incumbent | Mean Delta |
+| Comparison | N | W / T / L | PARALLAX 0.10.2 | Incumbent | Mean Delta |
 |---|---:|---:|---:|---:|---:|
-| CATH40 (5 tasks) SF AUC1 vs. DIAMOND `--ultra` | 5 | 5/0/0 | 0.2558 | 0.1473 | +0.1085 |
-| CATH40 (5 tasks) SF AUC1 vs. MMseqs2 `-s 7.5` | 5 | 5/0/0 | 0.2558 | 0.1349 | +0.1209 |
-| CATH40 (5 tasks) SF AUC1 vs. NCBI BLAST+ | 5 | 5/0/0 | 0.2558 | 0.1459 | +0.1099 |
-| CATH40 (4 `blastx` tasks) SF AUC1 vs. DIAMOND `--ultra -F 15` | 4 | 4/0/0 | 0.2202 | 0.1464 | +0.0738 |
-| CATH40 (4 `blastx` tasks) F1@1e-3 vs. DIAMOND `--ultra -F 15` | 4 | 3/0/1 | 0.7206 | 0.6992 | +0.0215 |
-| CATH40 `blastp` SF AUC1 vs. Foldseek-ProstT5 GPU | 1 | 0/0/1 | 0.3980 | 0.5313 | −0.1333 |
-| Real unseen CDS (4 tasks, 558k Swiss-Prot) Disc@1e-5 vs. DIAMOND `-F 15` | 4 | 4/0/0 | 0.5657 | 0.5429 | +0.0227 |
-| Real unseen CDS (4 tasks) `mean_qcovhsp` vs. DIAMOND `-F 15` | 4 | 0/3/1 | 0.8724 | 0.8780 | −0.0056 |
-| Real unseen CDS (4 tasks) Wall time vs. MMseqs2 `-s 7.5` | 4 | 0/0/4 | 33.9 s | 7.3 s | 3.6–6.0× slower |
-| Real unseen CDS (4 tasks) Peak RSS vs. DIAMOND `-F 15` | 4 | 0/0/4 | 11,358 MB | 2,764 MB | 3.4–4.5× higher |
+| CATH40 (5 tasks) SF AUC1 vs. DIAMOND `--ultra` | 5 | 5/0/0 | 0.2471 | 0.1473 | +0.0998 |
+| CATH40 (5 tasks) SF AUC1 vs. MMseqs2 `-s 7.5` | 5 | 5/0/0 | 0.2471 | 0.1349 | +0.1122 |
+| CATH40 (5 tasks) SF AUC1 vs. NCBI BLAST+ | 5 | 5/0/0 | 0.2471 | 0.1459 | +0.1012 |
+| CATH40 (4 `blastx` tasks) SF AUC1 vs. DIAMOND `--ultra -F 15` | 4 | 4/0/0 | 0.2119 | 0.1464 | +0.0655 |
+| CATH40 (4 `blastx` tasks) F1@1e-3 vs. DIAMOND `--ultra -F 15` | 4 | 2/1/1 | 0.7107 | 0.6992 | +0.0116 |
+| CATH40 `blastp` SF AUC1 vs. Foldseek-ProstT5 GPU | 1 | 0/0/1 | 0.3881 | 0.5313 | -0.1432 |
+| Real unseen CDS (4 tasks, 558k Swiss-Prot) Disc@1e-5 vs. DIAMOND `-F 15` | 4 | 4/0/0 | 0.5624 | 0.5429 | +0.0195 |
+| Real unseen CDS (4 tasks) `mean_qcovhsp` vs. DIAMOND `-F 15` | 4 | 0/3/1 | 0.8711 | 0.8780 | -0.0068 |
+| Real unseen CDS (4 tasks) Wall time vs. MMseqs2 `-s 7.5` | 4 | 0/0/4 | 46.7 s | 7.3 s | 5.3–8.0× slower |
+| Real unseen CDS (4 tasks) Peak RSS vs. DIAMOND `-F 15` | 4 | 0/0/4 | 11,830 MB | 2,764 MB | 4.2–4.5× higher |
 
-- **Wins:** Ahead on all 5 CATH40 superfamily tasks vs. DIAMOND, MMseqs2, and BLAST+, ahead on all 4 real unseen CDS discovery tasks vs. DIAMOND `-F 15` (0.5657 vs. 0.5429), and ahead of Foldseek-ProstT5 on CATH40 Family AUC1 (0.9856 vs. 0.9245) and decoy calibration (1/1,000 vs. 86/1,000 at 1e-3; 0/1,000 vs. 64/1,000 on SCOPe40).
-- **Losses:** Behind Foldseek-ProstT5 GPU on intact-protein SF AUC1 (CATH40 0.3980 vs. 0.5313; SCOPe40 30,178t 0.4357 vs. 0.5833, −14.77 pp). On short 150 bp translated reads (`cath40_blastx_150bp`), leads SF AUC1 (+2.47 pp) but trails DIAMOND `--ultra -F 15` on F1@1e-3 (0.5497 vs. 0.5583, −0.86 pp); trails DIAMOND `-F 15` on `mean_qcovhsp` on `synechocystis_fs5` (0.806 vs. 0.827). Even with `build-native` CUDA + H100, end-to-end wall time (incl. startup) is slower than MMseqs2 (33.9 s vs. 7.3 s mean; on *Sulfolobus* 2,317q: 53.16 s vs. DIAMOND `--ultra` 26.4 s and MMseqs2 8.9 s) and peak RSS is 3.4–4.5× higher (11,358 MB vs. DIAMOND 2,764 MB; MMseqs2 3.6 GB on *Sulfolobus*).
+- **Wins:** Ahead on all 5 CATH40 superfamily tasks vs. DIAMOND, MMseqs2, and BLAST+, ahead on all 4 real unseen CDS discovery tasks vs. DIAMOND `-F 15` (0.5624 vs. 0.5429), and ahead of Foldseek-ProstT5 on CATH40 Family AUC1 (0.9928 vs. 0.9245) and decoy specificity (0 decoy queries across all 5 CATH40 tasks [4,500 queries total; 0/1,000 on `cath40_blastp` vs. 86/1,000 for Foldseek] at E ≤ 1e-3). Out-of-box CATH40 wall times drop to 11.1–14.7 s (2.5–8.4× faster than 0.10.1 stock wheel).
+- **Sensitivity losses vs. incumbents & 0.10.1:** Behind Foldseek-ProstT5 GPU on `cath40_blastp` SF AUC1 (0.3881 vs. 0.5313). Against 0.10.1 on the pack, 5-task CATH40 SF AUC1 moves 0.2558 → 0.2471 and `cath40_blastp` 0.3980 → 0.3881 (matched rerun 0.4022 → 0.3881; reverting only the calibration restores 0.4022).
+- **Cause of the `cath40_blastp` AUC1 drop:** About half of the matched drop is the default `-e 10` output cutoff (294/1,000 queries end before any false positive vs. 34/1,000; at `-e 1000 -k 1000`, 0.10.2 reaches 0.3977 and 0.10.1 0.4047). The remaining 0.0070 persists at wide settings, where stricter E-values also narrow adaptive prefilter expansion (SF prefilter recall 0.332 → 0.311); deterministic PQ (+0.0002) and exact float32 DP do not cause the drop.
+- **Fixed-cutoff F1 shifts:** Because 0.10.2 E-values are conservative, fixed-cutoff F1@1e-3 trails DIAMOND `-F 15` on 150 bp `cath40_blastx_150bp` (0.5421 vs. 0.5583) and ties on 300 bp `cath40_blastx_300bp` (0.7988 vs. 0.8028; 0.10.1 led 0.8109); on `cath40_blastp` F1@1e-3 (0.8444), HMMER (0.8540) and BLAST+ (0.8477) edge ahead.
+- **Coverage on real CDS:** On real unseen CDS `mean_qcovhsp`, PARALLAX ties DIAMOND `-F 15` on 3 of 4 tasks and trails on `synechocystis_fs5` (0.805 vs. 0.827; 0/3/1 overall).
+- **Matched 3-repeat CDS speed (pack CLI):** At 32 threads on the same host, 0.10.2 bundled wheel averages 38.7 s (*Sulfolobus* 61.3 s) vs. 36.4 s (*Sulfolobus* 57.4 s) for 0.10.1 `build-native` (+6.2%), and 39.2 s (*Sulfolobus* 62.7 s) for 0.10.2 `build-native`.
+- **16-thread & incumbent CDS speed:** At 16 threads, the 0.10.2 wheel averages 45.6 s (*Sulfolobus* 69.6 s; single pack run 46.7 s mean / 71.4 s *Sulfolobus*) vs. 22.9 / 26.4 s for DIAMOND `--ultra` and 7.3 / 8.9 s for MMseqs2 (0.10.1 stock wheel timed out at 1,509.6 s).
+- **Memory vs. incumbents & 0.10.1:** On matched 32-thread CDS runs on the same host, 0.10.2 peak RSS is 11,860 MB vs. 11,903 MB for 0.10.1 (−43 MB; 4.2–4.5× DIAMOND `-F 15` 2,764 MB); against the pack's earlier 0.10.1 baseline runs, CDS mean RSS is 11,358 → 11,830 MB, CATH40 RSS is 3.0–3.1 → 3.4–3.6 GB, and CATH40 peak VRAM rose 9–17% on 4 of 5 tasks (exact float32 CUDA DP).
 
 ### 1. Remote Homology Sensitivity (SCOPe40 Dev & Blind-1 Held-Out Folds — Internal Panel)
 
-| Benchmark | Metric | DIAMOND `--ultra` (32 CPU threads) | DIAMOND `--ultra -F 15` (32 CPU threads) | MMseqs2 `-s 7.5` (32 CPU threads) | NCBI `blastx` (32 CPU threads) | Foldseek-ProstT5 (1× H100 GPU / 32 CPU threads) | **PARALLAX v0.10.0** (1× H100 GPU + 32 CPU threads) |
+| Benchmark | Metric | DIAMOND `--ultra` (32 CPU threads) | DIAMOND `--ultra -F 15` (32 CPU threads) | MMseqs2 `-s 7.5` (32 CPU threads) | NCBI `blastx` (32 CPU threads) | Foldseek-ProstT5 (1× H100 GPU / 32 CPU threads) | **PARALLAX v0.10.2** (1× H100 GPU + 32 CPU threads) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Dev SCOPe40 `blastx`** (2,000q → 23,352t incl. decoys) | Fam / SF / Fold / Twi | 0.404 / 0.195 / 0.0003 / 0.128 | 0.420 / 0.205 / 0.0003 / 0.133 | 0.365 / 0.179 / 0.0007 / 0.118 | 0.387 / 0.193 / 0.0005 / 0.126 | — | **0.664 / 0.430 / 0.0298 / 0.286** (164.9 q/s) |
-| **Dev SCOPe40 Decoys** | Queries @ 1e-3 / 1e-5 / 1e-10 | 3 / 0 / 0 | 7 / 1 / 0 | 2 / 0 / 0 | 3 / 0 / 0 | — | **1 / 0 / 0** |
-| **Blind-1 `blastx`** (1,000q → 6,658t, 251 folds) | Fam / SF / Fold (Decoys @ 1e-3/1e-5) | 0.407 / 0.204 / 0.0003 (—) | 0.432 / 0.220 / 0.0006 (7 / —) | 0.365 / 0.176 / 0.0005 (—) | 0.408 / 0.202 / 0.0006 (—) | — | **0.736 / 0.517 / 0.0424** (1 / 0) |
-| **Blind-1 `blastp`** (1,000q → 6,658t, 251 folds) | Fam / SF / Fold (Time · Decoys) | 0.405 / 0.201 / 0.0003 (3.49 s · 2/1) | — | 0.381 / 0.182 / 0.0006 (1.54 s · 0/0) | — | 0.856 / 0.672 / 0.091 (~11 s GPU [8.6 s encode]; 458 s CPU · 30/3) | **0.761 / 0.543 / 0.0511 (1.82 s · 2/0)** |
+| **Dev SCOPe40 `blastx`** (2,000q → 23,352t incl. decoys) | Fam / SF / Fold / Twi | 0.404 / 0.195 / 0.0003 / 0.128 | 0.420 / 0.205 / 0.0003 / 0.133 | 0.365 / 0.179 / 0.0007 / 0.118 | 0.387 / 0.193 / 0.0005 / 0.126 | — | **0.660 / 0.426 / 0.0285 / 0.283** (212.8 q/s) |
+| **Dev SCOPe40 Decoys** | Queries @ 1e-3 / 1e-5 / 1e-10 | 3 / 0 / 0 | 7 / 1 / 0 | 2 / 0 / 0 | 3 / 0 / 0 | — | **2 / 0 / 0** |
+| **Blind-1 `blastx`** (1,000q → 6,658t, 251 folds) | Fam / SF / Fold (Decoys @ 1e-3/1e-5) | 0.407 / 0.204 / 0.0003 (—) | 0.432 / 0.220 / 0.0006 (7 / —) | 0.365 / 0.176 / 0.0005 (—) | 0.408 / 0.202 / 0.0006 (—) | — | **0.736 / 0.517 / 0.0413** (0 / 0) |
+| **Blind-1 `blastp`** (1,000q → 6,658t, 251 folds) | Fam / SF / Fold (Time · Decoys) | 0.405 / 0.201 / 0.0003 (3.49 s · 2/1) | — | 0.381 / 0.182 / 0.0006 (1.54 s · 0/0) | — | 0.856 / 0.672 / 0.091 (~11 s GPU [8.6 s encode]; 458 s CPU · 30/3) | **0.764 / 0.544 / 0.0509** (1.35 s · 1/0) |
 
 *v0.9.0 Dev SCOPe40 ablations (see JSON for full record):* Evolutionary-only 0.368 / 0.180 (1 decoy); default sparse CSR + soft-3Di 0.633 / 0.401 (1 decoy); without Layer-3 reverse-target null 0.636 / 0.404 (28 decoys).
 
 ### 2. Short Reads, Long Noisy Frameshifts, Viral Fossils & Null Calibration
 
-| Benchmark | Metric | DIAMOND `--ultra` (32 CPU threads) | DIAMOND `--ultra -F 15` (32 CPU threads) | MMseqs2 `-s 7.5` (32 CPU threads) | NCBI `blastx` (32 CPU threads) | **PARALLAX v0.10.0** (1× H100 GPU + 32 CPU threads) |
+| Benchmark | Metric | DIAMOND `--ultra` (32 CPU threads) | DIAMOND `--ultra -F 15` (32 CPU threads) | MMseqs2 `-s 7.5` (32 CPU threads) | NCBI `blastx` (32 CPU threads) | **PARALLAX v0.10.2** (1× H100 GPU + 32 CPU threads) |
 |---|---|---:|---:|---:|---:|---:|
-| **Dev 150 bp** | Top-1 SF / F1@1e-3 (Prec) | 0.569 / 0.589 (99.8%) | 0.575 / 0.595 (99.8%) | 0.549 / 0.581 (99.7%) | 0.581 / 0.573 (99.8%) | **0.646 / 0.626 (100.0%)** |
-| **Dev 300 bp** | Top-1 SF / F1@1e-3 (Prec) | 0.768 / 0.829 (99.9%) | 0.790 / 0.838 (99.9%) | 0.752 / 0.809 (99.9%) | 0.762 / 0.817 (99.7%) | **0.837 / 0.843 (99.9%)** |
-| **Blind-1 150 bp** | Top-1 SF / F1@1e-3 (Prec) | 0.577 / 0.639 (99.8%) | 0.580 / 0.650 (99.8%) | 0.597 / 0.629 (99.8%) | 0.620 / 0.652 (99.8%) | **0.695 / 0.658 (100.0%)** |
-| **Dev Long 0.5% indel** | Non-Self SF · Cov · FP | 0.633 · 0.737 · 0.00% | 0.725 · 0.998 · 0.00% | 0.592 · 0.823 · 0.00% | 0.653 · 0.792 · 0.00% | **0.752 · 0.999 · 0.00%** |
-| **Dev Long 2.0% indel** | Non-Self SF · Cov · FP | 0.385 · 0.657 · 0.33% | 0.593 · 0.994 · 0.33% | 0.398 · 0.881 · 0.00% | 0.430 · 0.833 · 0.00% | **0.660 · 0.997 · 0.00%** |
-| **Dev Long 5.0% indel** | Non-Self SF · Cov · FP | 0.108 · 0.547 · 0.00% | 0.352 · 0.985 · 0.00% | 0.147 · 0.909 · 0.00% | 0.170 · 0.868 · 0.00% | **0.442 · 0.991 · 0.00%** |
-| **Blind-1 Long 2.0% indel** | Non-Self SF · Cov · FP | 0.420 · 0.651 · 0.00% | 0.602 · 0.993 · 0.00% | 0.408 · 0.875 · 0.00% | 0.455 · 0.846 · 0.00% | **0.662 · 0.997 · 0.00%** |
-| **Dev Viral Fossils (EVEs)** | AUPRC · Rec@1e-5 · FP/Mb · Cov | 0.9434 · 0.733 · 0.00 · 0.591 | 0.9998 · 0.987 · 0.00 · 0.968 | 0.8438 · 0.680 · 0.00 · 0.601 | 0.9729 · 0.827 · 0.00 · 0.622 | **1.0000 · 1.000 · 0.000 · 0.985** |
-| **Blind-2 Chr III EVEs** | AUPRC · Rec@1e-5 · FP/Mb · Cov | 0.7600 · 0.720 · 0.00 · 0.550 | 0.8800 · 0.840 · 0.00 · 0.818 | 0.7987 · 0.720 · 0.00 · 0.599 | 0.8800 · 0.760 · 0.00 · 0.607 | **0.9555 · 0.880 · 0.000 · 0.861** |
-| **5,000q Adversarial Null** | FP @ 1e-1 / 1e-3 / 1e-5 | 0.72% / 0.00% / 0.00% | 3.06% / 0.00% / 0.00% | 1.48% / 0.00% / 0.00% | 2.22% / 0.00% / 0.00% | 1.46% / 0.00% / 0.00% |
+| **Dev 150 bp** | Top-1 SF / F1@1e-3 (Prec) | 0.569 / 0.589 (99.8%) | 0.575 / 0.595 (99.8%) | 0.549 / 0.581 (99.7%) | 0.581 / 0.573 (99.8%) | **0.643 / 0.614** (100.0%) |
+| **Dev 300 bp** | Top-1 SF / F1@1e-3 (Prec) | 0.768 / 0.829 (99.9%) | 0.790 / 0.838 (99.9%) | 0.752 / 0.809 (99.9%) | 0.762 / 0.817 (99.7%) | **0.841 / 0.839** (99.9%) |
+| **Blind-1 150 bp** | Top-1 SF / F1@1e-3 (Prec) | 0.577 / 0.639 (99.8%) | 0.580 / 0.650 (99.8%) | 0.597 / 0.629 (99.8%) | 0.620 / 0.652 (99.8%) | **0.689** / 0.643 (100.0%) |
+| **Dev Long 0.5% indel** | Non-Self SF · Cov · FP | 0.633 · 0.737 · 0.00% | 0.725 · 0.998 · 0.00% | 0.592 · 0.823 · 0.00% | 0.653 · 0.792 · 0.00% | **0.738 · 0.999 · 0.00%** |
+| **Dev Long 2.0% indel** | Non-Self SF · Cov · FP | 0.385 · 0.657 · 0.33% | 0.593 · 0.994 · 0.33% | 0.398 · 0.881 · 0.00% | 0.430 · 0.833 · 0.00% | **0.655 · 0.997 · 0.00%** |
+| **Dev Long 5.0% indel** | Non-Self SF · Cov · FP | 0.108 · 0.547 · 0.00% | 0.352 · 0.985 · 0.00% | 0.147 · 0.909 · 0.00% | 0.170 · 0.868 · 0.00% | **0.432 · 0.991 · 0.00%** |
+| **Blind-1 Long 2.0% indel** | Non-Self SF · Cov · FP | 0.420 · 0.651 · 0.00% | 0.602 · 0.993 · 0.00% | 0.408 · 0.875 · 0.00% | 0.455 · 0.846 · 0.00% | **0.652 · 0.997 · 0.00%** |
+| **Dev Viral Fossils (EVEs)** | AUPRC · Rec@1e-5 · FP/Mb · Cov | 0.9434 · 0.733 · 0.00 · 0.591 | 0.9998 · 0.987 · 0.00 · 0.968 | 0.8438 · 0.680 · 0.00 · 0.601 | 0.9729 · 0.827 · 0.00 · 0.622 | **1.0000 · 1.000 · 0.000 · 0.986** |
+| **Blind-2 Chr III EVEs** | AUPRC · Rec@1e-5 · FP/Mb · Cov | 0.7600 · 0.720 · 0.00 · 0.550 | 0.8800 · 0.840 · 0.00 · 0.818 | 0.7987 · 0.720 · 0.00 · 0.599 | 0.8800 · 0.760 · 0.00 · 0.607 | **0.9819** · 0.840 · 0.000 · **0.977** |
+| **5,000q Adversarial Null** | FP @ 1e-1 / 1e-3 / 1e-5 | 0.72% / 0.00% / 0.00% | 3.06% / 0.00% / 0.00% | 1.48% / 0.00% / 0.00% | 2.22% / 0.00% / 0.00% | 0.46% / 0.00% / 0.00% |
 
 ### 3. Proteome-Scale (570,865-Protein Swiss-Prot) & Real Biological Queries
 
-Timings below compare **PARALLAX v0.10.0** on 1× NVIDIA H100 80GB GPU + 32 CPU threads (AMD EPYC Zen 3, AVX2) against CPU incumbents on 32 CPU threads.
+Timings below compare **PARALLAX v0.10.2** on 1× NVIDIA H100 80GB GPU + 32 CPU threads (AMD EPYC Zen 3, AVX2) against CPU incumbents on 32 CPU threads.
 
 | Tool (Hardware) | Index Disk | Index Build | 10,000q Throughput | Blind-3 *S. pombe* (1,000 genes) Disc@1e-5 · Qcov · Time | Blind-4 Viral (500 genomes) Disc@1e-5 · Qcov · Time |
 |---|---:|---:|---:|---:|---:|
@@ -208,18 +216,20 @@ Timings below compare **PARALLAX v0.10.0** on 1× NVIDIA H100 80GB GPU + 32 CPU 
 | **DIAMOND `--ultra -F 15`** (32 CPU threads) | — | — | 124.0 q/s | 0.630 · 0.762 · 71.0 s | 0.806 · 0.835 · 55.1 s |
 | **MMseqs2 `-s 7.5`** (32 CPU threads) | — | — | 232.9 q/s | 0.600 · 0.750 · 15.3 s | 0.806 · 0.828 · 10.5 s |
 | **NCBI `blastx`** (32 CPU threads) | — | — | 21.4 q/s *(500q)* | — | — |
-| **PARALLAX v0.10.0** (1× H100 GPU + 32 CPU threads) | **1.085 GB** | 362.7 s *(resumable)* | **222.6 q/s** (44.9 s; CSR 8.6 s / 6.77 GB) | 0.613 · **0.776** · 18.4 s | 0.802 · **0.843** · **9.6 s** |
+| **PARALLAX v0.10.2** (1× H100 GPU + 32 CPU threads) | **1.085 GB** | 475.6 s *(resumable)* | 209.3 q/s (47.8 s) | 0.611 · **0.777** · 20.2 s | 0.802 · **0.843** · 10.0 s |
+
+
+**Largest verified database (scale & nulls):** 717,081 reversed Swiss-Prot decoy sequences (265.0M AA, 2 blocks at the default 250M AA limit). Index build took 612.6 s (0.10.1: 487.7 s; 1.38 GB disk, 10.42 GB peak RSS); 1,000-query searches took 16.9 s (`blastp`) and 21.2 s (`blastx`) at 12.67 GB peak RSS (0 shuffle/batch flips, 0 role-swap FPs at E ≤ 1e-3, 0 structureless FPs at E ≤ 1e-3).
 
 ---
 
 ## Known Limitations & Honest Tradeoffs
 
-- **Intact-Protein Ceiling vs Foldseek-ProstT5:** On a 200-query Dev SCOPe40 protein oracle (6,985 targets), running PARALLAX v0.10.0's exact scoring and MIT `MAT3DI_NATS` on ProstT5 reaches 0.872 / 0.674 / 0.109 (Fam / SF / Fold). The remaining gap from 0.543 to 0.672 SF reflects the frozen 35M-parameter ESM-2 encoder (52.0% top-1 3Di agreement with ProstT5, traded for 9.9× faster GPU encoding: 1,765 vs 178 seq/s).
-- **Calibration Across Null Types & Tail Counts:** Under the 2× two-channel Bonferroni union bound, 4 of 11 tested null sets fall inside 0.5–2.0× nominal at E ≤ 0.1 (reversed Swiss-Prot: 0.51–0.58× for DNA, 0.68× for `blastp`), and all 11 stay conservative. Shuffled Swiss-Prot (0.40–0.48×), random DNA (0.18–0.38×), and the 5,000-query mixed null (0.15×) stay stricter due to stop-codon penalties, GC skew, and low-complexity suppression.
-- **Extreme E ≤ 1e-3 Tail & Decoys:** At E ≤ 1e-3, reversed Swiss-Prot 1,000 bp produces 2/1,000 hits vs SCOPe40 (2.0× nominal) and 2/500 vs 571k Swiss-Prot (0/500 on 150 and 500 bp; 2/1,500 pooled = 1.33×, Poisson p = 0.090 for 2/500; larger-N tail runs are planned). Blind-1 decoys at E ≤ 1e-3 / 1e-5 moved from 0/0 to 1/0 (`blastx`) and 0/0 to 2/0 (`blastp`); Blind-2 EVE AUPRC shifted slightly from 0.9576 to 0.9555 (0.000 FP/Mb, recall unchanged at 0.880).
-- **Unthresholded Short-Read Wrong-Hit Rate & Small-DB Speed:** Because calibrated E-values return more borderline E = 1–10 hits on unmatched reads, the unthresholded top-1 wrong-hit rate rose (Dev 150 bp 0.227 → 0.349, Dev 300 bp 0.074 → 0.158, Blind-1 150 bp 0.202 → 0.294), and small-DB Blind-1 150 bp slowed from 707 to 504 q/s (3.2× more emitted hits). At fixed E ≤ 1e-3, 150 bp precision stays 100.0% (0 FP), and Blind-1 `blastp` runs at 1.82 s (vs 1.69 s in v0.9.0) with PQ-60 on by default.
-- **Extreme Single-Domain Globin Divergence:** Against full 571k Swiss-Prot (`blastp`), *Paramecium caudatum* truncated hemoglobin (`P15160`) does not recover sperm whale myoglobin (`P02185`) in the top 500 hits (E ≤ 10), reflecting the 35M encoder limit on ultra-divergent 117-AA domains.
-- **GPU Indexing, Repetitive 3Di, & Pretraining Overlap:** Building 65M+ UniRef50 indexes requires a GPU, and 5,169 repetitive 3Di 5-mers exceeding `max_df` on Swiss-Prot are skipped during CSR allocation to save 3.11 GB RAM. Cross-window chaining retains the best single-window bitscore/E-value as a conservative bound. Both ESM-2 35M and ProstT5 were pretrained on UniRef50; PARALLAX's 3Di/RVQ heads were distilled excluding all SCOPe40 Dev/Blind and viral-fossil targets.
+- **Intact-Protein Ceiling vs Foldseek-ProstT5:** The `blastp` superfamily gap (0.544 vs 0.672) reflects the frozen 35M ESM-2 encoder (52.0% 3Di agreement with ProstT5, traded for 9.9× faster GPU encoding).
+- **Conservative E-Values:** E-values are now conservative: standard forward nulls give 0.07–0.24× of the nominal false-positive rate (0.27× on CATH40 `blastx` reversed null) (0 of 11 standard nulls inside 0.5–2.0× at E ≤ 0.1; 5,000q null at 0.46%, 0 at 1e-3) and role-swapped nulls up to 0.61×. A fixed E ≤ 1e-3 cutoff behaves like a stricter cutoff, reducing fixed-cutoff F1/recall on short reads, frameshifts, and CATH40 300 bp / `blastp` F1@1e-3. Human intergenic DNA vs 5k CATH40 still has 20/1,000 hits at E ≤ 1e-3 (0.10.1: 21).
+- **Sensitivity Tradeoffs:** Stricter E-values lower Dev SCOPe40 SF (0.430 → 0.426, decoys 1 → 2), short-read F1@1e-3 (Dev 150/300 bp 0.614/0.839, Blind-1 150 bp 0.643), long-read recall (0.738/0.655/0.432; Blind-1 0.652), Blind-2 recall@1e-5 (0.840), and Blind-3 discovery (0.611).
+- **Throughput & Memory:** Exact float32 CUDA DP and float64 PQ slow 10,000q Swiss-Prot (224 → 209.3 q/s; Blind-3 18.9 → 20.2 s; Blind-4 9.5 → 10.0 s; 571k build 369.5 → 475.6 s), while peak RSS stays lower (13.03 → 13.00 GB) and Dev `blastx`, Blind-1, and CPU-DP *Sulfolobus* run faster.
+- **Calibration Selection Scope & Open Constants:** Because calibration alternatives were inspected on Blind-1 and Blind-2 during diagnosis, those two sets are reported as observed benchmark results rather than untouched hold-outs for this patch. Four empirical scoring and chaining constants remain open for derived replacements.
 
 ---
 
@@ -230,7 +240,7 @@ Timings below compare **PARALLAX v0.10.0** on 1× NVIDIA H100 80GB GPU + 32 CPU 
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Three-Phase Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.10.0},
+  version = {0.10.2},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

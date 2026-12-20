@@ -32,6 +32,8 @@ jobs:
         include:
           - os: ubuntu-latest
             arch: x86_64
+            before_all: "dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo && dnf install -y cuda-nvcc-12-8 cuda-cudart-devel-12-8"
+            extra_env: "PARALLAX_REQUIRE_CUDA=1 PATH=/usr/local/cuda/bin:$PATH"
           - os: ubuntu-24.04-arm
             arch: aarch64
           - os: macos-15
@@ -48,7 +50,8 @@ jobs:
       CIBW_ARCHS_LINUX: ${{ matrix.arch }}
       CIBW_ARCHS_MACOS: ${{ matrix.arch }}
       CIBW_ENVIRONMENT: "PARALLAX_REQUIRE_NATIVE=1"
-      CIBW_ENVIRONMENT_LINUX: "PARALLAX_REQUIRE_NATIVE=1 PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu"
+      CIBW_BEFORE_ALL_LINUX: "${{ matrix.before_all }}"
+      CIBW_ENVIRONMENT_LINUX: "PARALLAX_REQUIRE_NATIVE=1 ${{ matrix.extra_env }} PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu"
       CIBW_TEST_REQUIRES: "pytest"
       CIBW_TEST_COMMAND: >-
         python -c "from parallax import dp, prefilter, evalue; from parallax._native_loader import loaded_cpu_lib_path; assert dp._DUAL_LIB is not None and prefilter._FAST_PREF_LIB is not None and evalue._EV_CPP_LIB is not None; print('Loaded bundled native C++:', loaded_cpu_lib_path())"

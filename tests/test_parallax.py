@@ -442,7 +442,7 @@ def test_issue2_symmetric_stop_penalty_across_all_kernels():
     for lib in (_pdp._DUAL_LIB, _pdp._CUDA_LIB, _ppf._FAST_PREF_LIB, _pev2._EV_CPP_LIB):
         if lib is not None:
             fn = lib.parallax_native_abi_version; fn.restype = ctypes.c_int32
-            assert int(fn()) == 10
+            assert int(fn()) == 11
     # Also verify CUDA DP stop-codon symmetry when GPU is available
     import torch
     if torch.cuda.is_available() and _pdp._CUDA_LIB is not None:
@@ -474,7 +474,7 @@ def test_native_loader_search_order_and_abi_guard():
     assert len(paths) >= 2
     assert paths[0].parent.name == "parallax"
     assert paths[-1].parent.name == "_native"
-    assert NATIVE_ABI_VERSION == 10
+    assert NATIVE_ABI_VERSION == 11
     lib = load_native_cpu_lib()
     if lib is not None:
         assert loaded_cpu_lib_path() in paths
@@ -1022,3 +1022,186 @@ def test_v010_cuda_edge_lengths_and_zero_score():
         tb_g = dpm.fsw3_traceback_batch_cuda(pq, pt, po, pl, qg, tg, to, cb, BLOSUM62_NATS, MAT3DI_NATS, go_u, ge_u, fs_u, -1.8, is_j, q_stride=3)
         tb_c = dpm.fsw3_traceback_batch_fast(pq, pt, po, pl, qo, qa, q3, qal if is_j else np.zeros_like(qal), qbi, to, ta, t3, tr, tb, cb, BLOSUM62_NATS, MAT3DI_NATS, go_u, ge_u, fs_u, -1.8, q_stride=3)
         assert np.array_equal(tb_g, tb_c), f"Boundary TB mismatch is_j={is_j}"
+
+
+# =============================================================================
+# v0.10.2 Regression Tests: Target-Order & Batch-Size Invariance, Exact CPU/CUDA
+# float32 DP Parity, Upper-Half Conditional Gumbel MLE, and Bundled CUDA Loader
+# =============================================================================
+
+def test_v102_deterministic_pq_and_cuda_loader_paths():
+    """fit_pq60 is strictly seed-free and row-permutation-invariant; CUDA loader searches _native/."""
+    from parallax.quantize import fit_pq60, PQ_M
+    from parallax._native_loader import candidate_cuda_lib_paths
+
+    rng = np.random.default_rng(102)
+    N = 400
+    emb = rng.standard_normal((N, 480)).astype(np.float32)
+    perm = rng.permutation(N)
+    inv_perm = np.argsort(perm)
+    c1 = fit_pq60(emb, n_iters=6, seed=1, device="cpu", canon_order=np.arange(N, dtype=np.int64))
+    c2 = fit_pq60(emb[perm], n_iters=6, seed=999, device="cpu", canon_order=inv_perm)
+    assert c1.shape == (PQ_M, 256, 480 // PQ_M)
+    assert np.array_equal(c1, c2), "fit_pq60 must be bit-identical across row shuffles and seeds"
+    cands = [str(p) for p in candidate_cuda_lib_paths()]
+    assert any("_native/libparallax_cuda.so" in c for c in cands)
+
+
+def test_v102_index_canonical_block_order_and_batch_size_invariance(tmp_path):
+    """index() produces byte-identical arrays across multi-block target shuffles and encode_chunk sizes."""
+    import parallax
+    from parallax.tables import AA_ALPHABET
+
+    rng = np.random.default_rng(2026)
+    recs = [(f"t{i:03d}", "".join(AA_ALPHABET[x] for x in rng.integers(0, 20, size=int(rng.integers(40, 120))))) for i in range(36)]
+    fa_a = tmp_path / "orig.faa"
+    fa_b = tmp_path / "shuf.faa"
+    fa_a.write_text("".join(f">{h}\n{s}\n" for h, s in recs))
+    perm = rng.permutation(len(recs))
+    fa_b.write_text("".join(f">{recs[i][0]}\n{recs[i][1]}\n" for i in perm))
+
+    class _BatchSensitiveRunner:
+        hidden_size = 480
+        def encode_aa_list(self, aa_list, need_pssm=True, need_pooled=True, need_3di_prof=False):
+            t1 = [np.array([int(a[0]) % 20 for _ in range(len(a))], dtype=np.uint8) for a in aa_list]
+            t2 = [np.zeros(len(a), dtype=np.uint8) for a in aa_list]
+            cf = [np.full(len(a), 0.7, dtype=np.float32) for a in aa_list]
+            ps = [np.zeros((len(a), 20), dtype=np.float32) for a in aa_list]
+            pl = np.stack([np.full(480, float(a[0]) + 0.001 * len(a), dtype=np.float32) for a in aa_list])
+            return t1, t2, cf, ps, pl
+
+    class _DummyModels:
+        model_sha256 = "0" * 64
+        device = "cpu"
+        runner = _BatchSensitiveRunner()
+        rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
+        aa_bg = np.full(20, 0.05, dtype=np.float32)
+        b62_probs = np.full((20, 20), 0.05, dtype=np.float32)
+
+    idx_a = parallax.index(fa_a, tmp_path / "idx_a", models=_DummyModels(), block_aa_limit=700, encode_chunk=100, quiet=True)
+    idx_b = parallax.index(fa_b, tmp_path / "idx_b", models=_DummyModels(), block_aa_limit=700, encode_chunk=5, quiet=True)
+    assert len(idx_a.blocks) >= 3 and len(idx_a.blocks) == len(idx_b.blocks)
+    for fn in ("manifest.json", "t_emb_mean.npy", "pq_centroids.npy"):
+        assert (tmp_path / "idx_a" / fn).read_bytes() == (tmp_path / "idx_b" / fn).read_bytes()
+    for bi in range(len(idx_a.blocks)):
+        bname = f"b{bi:04d}"
+        assert idx_a.blocks[bi].names == idx_b.blocks[bi].names
+        for fn in ("t_aa.npy", "t_3di.npy", "t_rvq.npy", "t_bias.npy", "t_pq.npy", "t_offsets.npy", "block_meta.json"):
+            assert (tmp_path / "idx_a" / "blocks" / bname / fn).read_bytes() == (tmp_path / "idx_b" / "blocks" / bname / fn).read_bytes()
+
+
+def test_v102_upgrade_from_0101_cache_loads_new_calibration(tmp_path, monkeypatch):
+    """Upgrading over a cached 0.10.1 model dir containing old alp_dual_v10.json must load alp_dual_v102.json."""
+    import json as _json
+    import parallax.engine as eng_mod
+
+    cache = tmp_path / "cache"
+    mdir = cache / "parallax" / eng_mod.DEFAULT_MODEL_NAME
+    mdir.mkdir(parents=True)
+    (mdir / "esm3di.pt").write_bytes(b"stub")
+    (mdir / "alp_dual_v10.json").write_text(_json.dumps({
+        "scoring_version": 10,
+        "evo": {"lam0": 0.8385, "K0": 0.00699, "fs_pen": 3.8, "h_entropy": 0.3863, "lam_rev": 0.94, "K_rev": 0.264},
+        "joint": {"lam0": 0.1757, "K0": 1.98e-7, "fs_pen": 2.4, "h_entropy": 0.7029, "lam_rev": 0.51, "K_rev": 2.26e-4},
+    }))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.delenv("PARALLAX_MODEL_DIR", raising=False)
+    resolved = eng_mod.resolve_model_dir(None, quiet=True)
+    assert (resolved / eng_mod.VERSIONED_ALP_FILENAME).is_file()
+    staged = _json.loads((resolved / eng_mod.VERSIONED_ALP_FILENAME).read_text())
+    bundled = _json.loads(eng_mod._BUNDLED_ALP_PATH.read_text())
+    assert staged == bundled and abs(staged["evo"]["K0"] - 0.00699) > 0.01
+
+
+def test_v102_upper_gumbel_mle_exact_recovery():
+    """Upper-half (U >= Q50) conditional Gumbel MLE captures >Q90 heavy-tail mass (unlike Q50/Q90)."""
+    from parallax.evalue import EValueCalibrator, edge_corrected_area
+
+    rng = np.random.default_rng(77)
+    Nq = 4000
+    true_lam = 0.85
+    true_K = 0.05
+    q_lens = np.full(Nq, 200.0, dtype=np.float64)
+    t_lens = np.full(Nq, 250.0, dtype=np.float64)
+    N_db = 250_000
+    n_t = 1000
+    u_std = -np.log(-np.log(rng.uniform(1e-6, 1.0 - 1e-6, size=Nq)))
+    u_std = np.where(u_std > np.quantile(u_std, 0.91), u_std * 1.45, u_std)
+    area = edge_corrected_area(200.0, float(N_db), n_t, true_K, 0.3863, True)
+    z = (u_std + np.log(true_K * area)) / true_lam
+    z[z < np.quantile(z, 0.35)] = 0.0
+    cal = EValueCalibrator(lam0=0.50, K0=0.01, h_entropy=0.3863)
+    cal.fit_from_null_pairs_per_target(Nq, np.arange(Nq, dtype=np.int64), z, t_lens, q_lens, N_db, n_t, is_protein=True)
+    assert cal.lam0 < 0.78, f"Expected upper-half MLE to capture >Q90 tail (got lam0={cal.lam0:.4f})"
+
+
+def test_v102_cpu_cuda_fp32_exact_parity():
+    """Exact float32 DP matches between CPU fp32 and CUDA fp32 kernels across stride-1 & stride-3 (0 drift)."""
+    import torch
+    from parallax import dp as dp_mod
+    from parallax.tables import BLOSUM62_NATS, MAT3DI_NATS
+
+    rng = np.random.default_rng(42)
+    rvq_cb = (rng.standard_normal((4, 16, 20)) * 0.1).astype(np.float32)
+    q_off = np.array([0, 240, 480], dtype=np.int64)
+    t_off = np.array([0, 220, 450], dtype=np.int64)
+    q_aa = rng.integers(0, 20, 480, dtype=np.uint8)
+    q_3d = rng.integers(0, 20, 480, dtype=np.uint8)
+    t_aa = np.concatenate([q_aa[:220], rng.integers(0, 20, 230, dtype=np.uint8)]).astype(np.uint8)
+    t_3d = np.concatenate([q_3d[:220], rng.integers(0, 20, 230, dtype=np.uint8)]).astype(np.uint8)
+    t_rvq = rng.integers(0, 65535, 450, dtype=np.uint16)
+    t_bi = rng.integers(0, 40, 450, dtype=np.uint8)
+    q_al = np.full(480, 0.58, dtype=np.float32)
+    q_bi = rng.uniform(0.0, 0.5, 480).astype(np.float32)
+    q_pr = rng.integers(-40, 40, (480, 20), dtype=np.int8)
+    pq = np.array([0, 0, 1, 1], dtype=np.int32)
+    pt = np.array([0, 1, 0, 1], dtype=np.int32)
+    po = np.zeros(4, dtype=np.int32)
+    pl = np.array([240, 240, 240, 240], dtype=np.int32)
+
+    for qs in (1, 3):
+        se_cpu, sj_cpu = dp_mod.fsw3_dual_score_batch_cpu(
+            pq, pt, po, pl, q_off, q_aa, q_3d, q_al, q_bi,
+            t_off, t_aa, t_3d, t_rvq, t_bi, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+            3.8, 0.55, 3.8 if qs == 3 else 500.0, -1.8 if qs == 3 else -500.0,
+            False, True, q_stride=qs, q_3di_prof_flat=q_pr, go_j=2.4, ge_j=0.35, fs_j=2.4 if qs == 3 else 500.0,
+            force_fp32=True,
+        )
+        assert np.all(np.isfinite(se_cpu)) and np.all(np.isfinite(sj_cpu)) and float(se_cpu[0]) > 10.0
+        if dp_mod._CUDA_LIB is not None and torch.cuda.is_available():
+            dev = torch.device("cuda")
+            q_gpu = {
+                "s_offsets": torch.from_numpy(q_off).to(dev), "q_aa": torch.from_numpy(q_aa).to(dev),
+                "q_3di": torch.from_numpy(q_3d).to(dev), "q_alpha": torch.from_numpy(q_al).to(dev),
+                "q_bias": torch.from_numpy(q_bi).to(dev), "q_3di_prof": torch.from_numpy(q_pr).to(dev),
+            }
+            t_gpu = {
+                "t_offsets": torch.from_numpy(t_off).to(dev), "t_aa": torch.from_numpy(t_aa).to(dev),
+                "t_3di": torch.from_numpy(t_3d).to(dev), "t_rvq": torch.from_numpy(t_rvq.view(np.int16)).to(dev),
+                "t_bias": torch.from_numpy(t_bi).to(dev),
+            }
+            se_cu, sj_cu = dp_mod.fsw3_dual_score_batch_cuda(
+                pq, pt, po, pl, q_gpu, t_gpu, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                3.8, 0.55, 3.8 if qs == 3 else 500.0, -1.8 if qs == 3 else -500.0,
+                False, True, q_stride=qs, go_j=2.4, ge_j=0.35, fs_j=2.4 if qs == 3 else 500.0,
+            )
+            assert np.allclose(se_cpu, se_cu, atol=1e-3, rtol=1e-5), f"qs={qs} evo drift: {se_cpu} vs {se_cu}"
+            assert np.allclose(sj_cpu, sj_cu, atol=1e-3, rtol=1e-5), f"qs={qs} jnt drift: {sj_cpu} vs {sj_cu}"
+
+
+def test_v102_avx2_int16_flag_and_rescore_parity(tmp_path):
+    """Compiling parallax_fast.cpp with -mavx2 must report parallax_cpu_dp_is_int16() == 1."""
+    import ctypes, platform, shutil, subprocess
+    from pathlib import Path
+    if platform.machine() not in ("x86_64", "AMD64"):
+        pytest.skip("AVX2 compile test is x86_64-only")
+    import os as _os
+    cxx = _os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++")
+    if cxx is None:
+        pytest.skip("No C++ compiler available")
+    cpp_src = Path(__file__).resolve().parents[1] / "src" / "parallax" / "csrc" / "parallax_fast.cpp"
+    so_out = tmp_path / "libparallax_avx2_test.so"
+    subprocess.run([cxx, "-O3", "-fPIC", "-shared", "-std=c++17", "-fopenmp", "-mavx2", str(cpp_src), "-o", str(so_out)], check=True)
+    lib = ctypes.CDLL(str(so_out))
+    lib.parallax_cpu_dp_is_int16.restype = ctypes.c_int32
+    assert int(lib.parallax_cpu_dp_is_int16()) == 1

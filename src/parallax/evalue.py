@@ -553,7 +553,11 @@ class EValueCalibrator:
         self, n_queries: int, pair_qi: np.ndarray, pair_z: np.ndarray, pair_tlen: np.ndarray,
         q_nt_lens: np.ndarray, db_total_aa: int, db_n_targets: int, is_protein: bool = False,
     ) -> "EValueCalibrator":
-        """Exact untrimmed Gumbel upper-quantile (Q50/Q90) estimator for per-target Bonferroni E-values."""
+        """Exact upper-half (U >= median) conditional Gumbel MLE for per-target Bonferroni E-values.
+
+        Conditioning on U >= Q50 eliminates left-tail z=0 censoring bias while fitting the full upper
+        tail without an arbitrary upper-quantile choice (exact closed-form K = ln(2) * exp(lam * Q50)).
+        """
         Nq = int(n_queries)
         if Nq <= 0 or len(pair_qi) == 0:
             return self
@@ -564,11 +568,10 @@ class EValueCalibrator:
         n_t = max(1, int(db_n_targets))
         N_db = max(1.0, float(db_total_aa))
         inv_h = 1.0 / max(1e-6, self.h_entropy)
-        y50 = -math.log(-math.log(0.50))
-        dy = -math.log(-math.log(0.90)) - y50
+        ln2 = math.log(2.0)
         lam = max(0.08, min(1.50, self.lam0))
         K_cur = max(1e-10, self.K0)
-        for _ in range(16):
+        for _ in range(12):
             log_area = _pair_log_area_numba(pqi, ptl, qn, N_db, n_t, K_cur, inv_h, is_protein)
             cand_u = pz - log_area / lam
             u = np.full(Nq, -np.inf, dtype=np.float64)
@@ -579,13 +582,29 @@ class EValueCalibrator:
                     -math.log(max(1.0, edge_corrected_area(float(qn[i]), N_db, n_t, K_cur, self.h_entropy, is_protein))) / lam
                     for i in np.nonzero(no_hit)[0]
                 ], dtype=np.float64)
-            q50, q90 = np.quantile(u, [0.50, 0.90])
-            lam = max(0.08, min(1.50, dy / max(1e-6, float(q90 - q50))))
-            K_cur = math.exp(lam * (float(q50) - y50 / lam))
+            q50 = float(np.median(u))
+            x = u[u >= q50] - q50
+            if len(x) < 4 or float(np.max(x)) <= 1e-8:
+                break
+            sx = float(np.sum(x))
+            nx = float(len(x))
+            best_ll = -1e30
+            best_lam = lam
+            for lt in np.linspace(0.08, 1.40, 133):
+                ll = nx * math.log(float(lt)) - float(lt) * sx - ln2 * float(np.sum(np.exp(-float(lt) * x)))
+                if ll > best_ll:
+                    best_ll = ll
+                    best_lam = float(lt)
+            for lt in np.linspace(max(0.08, best_lam - 0.015), min(1.40, best_lam + 0.015), 31):
+                ll = nx * math.log(float(lt)) - float(lt) * sx - ln2 * float(np.sum(np.exp(-float(lt) * x)))
+                if ll > best_ll:
+                    best_ll = ll
+                    best_lam = float(lt)
+            lam = best_lam
+            K_cur = ln2 * math.exp(lam * q50)
         self.lam0 = float(lam)
         self.K0 = float(K_cur)
         return self
-
     def fit_rev_pairwise_mle(
         self, rev_scores_2d: np.ndarray, q_nt_lens: np.ndarray, t_aa_lens: np.ndarray, is_protein: bool = False,
     ) -> "EValueCalibrator":

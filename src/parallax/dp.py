@@ -305,11 +305,12 @@ def fsw3_traceback_batch_numba(
     return out
 
 
-from ._native_loader import NATIVE_ABI_VERSION as _NATIVE_ABI_VERSION, check_native_abi as _check_abi, load_native_cpu_lib as _load_cpu_lib
+from ._native_loader import NATIVE_ABI_VERSION as _NATIVE_ABI_VERSION, check_native_abi as _check_abi, load_native_cpu_lib as _load_cpu_lib, load_native_cuda_lib as _load_cuda_lib
 
 _DUAL_LIB = None
 _HAS_CPP_TB = False
 _HAS_CPP_FP32 = False
+_CPU_DP_IS_INT16 = False
 _cand = _load_cpu_lib()
 if _cand is not None:
     try:
@@ -345,17 +346,21 @@ if _cand is not None:
         ]
         _HAS_CPP_TB = True
         _HAS_CPP_FP32 = True
+        _is_i16_fn = getattr(_DUAL_LIB, 'parallax_cpu_dp_is_int16', None)
+        if _is_i16_fn is not None:
+            _is_i16_fn.restype = ctypes.c_int32
+            _CPU_DP_IS_INT16 = bool(_is_i16_fn())
+        else:
+            _CPU_DP_IS_INT16 = True
     except (OSError, AttributeError):
-        _DUAL_LIB = None; _HAS_CPP_TB = False; _HAS_CPP_FP32 = False
+        _DUAL_LIB = None; _HAS_CPP_TB = False; _HAS_CPP_FP32 = False; _CPU_DP_IS_INT16 = False
 
 _CUDA_LIB = None
 _CUDA_TABLES_KEY = {}
 _CUDA_SO = Path(__file__).with_name("libparallax_cuda.so")
-if _CUDA_SO.exists() and torch.cuda.is_available():
+_cand_cu = _load_cuda_lib()
+if _cand_cu is not None:
     try:
-        _cand_cu = ctypes.CDLL(str(_CUDA_SO))
-        if not _check_abi(_cand_cu):
-            raise OSError("Stale libparallax_cuda.so ABI (re-run `parallax build-native --cuda-arch auto`)")
         _CUDA_LIB = _cand_cu
         _CUDA_LIB.parallax_cuda_upload_tables.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         _CUDA_LIB.parallax_cuda_upload_tables.restype = ctypes.c_int
@@ -458,6 +463,7 @@ def fsw3_dual_score_batch_cpu(
     go, ge, fs, stop_pen, reverse_target, compute_jnt, q_stride: int = 3,
     q_3di_prof_flat=None,
     go_j: float | None = None, ge_j: float | None = None, fs_j: float | None = None,
+    force_fp32: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     P = len(pair_q_idx)
     if P == 0:
@@ -466,12 +472,12 @@ def fsw3_dual_score_batch_cpu(
     g_ej = float(ge if ge_j is None else ge_j)
     f_sj = float(fs if fs_j is None else fs_j)
 
-    if q_stride == 1:
+    if q_stride == 1 or force_fp32:
         return _rescore_fp32_subset(
             np.arange(P, dtype=np.int64), pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
             q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
             t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
-            go, ge, fs, stop_pen, reverse_target, compute_jnt, 1, q_3di_prof_flat, g_oj, g_ej, f_sj,
+            go, ge, fs, stop_pen, reverse_target, compute_jnt, int(q_stride), q_3di_prof_flat, g_oj, g_ej, f_sj,
         )
 
     if _DUAL_LIB is not None:
@@ -632,7 +638,7 @@ def fsw3_dual_score_batch_cuda(
             bnd_buf = torch.empty((n_blocks, max_lq * 2, 2), dtype=torch.float32, device=dev)
         else:
             n_blocks = min(sm_count * 8, max(32, (Ps + 7) // 8))
-            bnd_buf = torch.empty((n_blocks * 8, max_lq, 2), dtype=torch.int32, device=dev)
+            bnd_buf = torch.empty((n_blocks * 8, max_lq * 2, 2), dtype=torch.float32, device=dev)
         oe_g = torch.empty(Ps, dtype=torch.float32, device=dev)
         oj_g = torch.empty(Ps, dtype=torch.float32, device=dev) if compute_jnt else torch.empty(1, dtype=torch.float32, device=dev)
         rc = _CUDA_LIB.parallax_cuda_fsw3_dual(
@@ -655,7 +661,7 @@ def fsw3_dual_score_batch_cuda(
             out_j[order] = oj_g.cpu().numpy()
 
     if cpu_arrays is not None:
-        sat = np.nonzero((out_e >= 480.0) | (out_j >= 480.0) | ~np.isfinite(out_e) | ~np.isfinite(out_j))[0]
+        sat = np.nonzero(~np.isfinite(out_e) | ~np.isfinite(out_j))[0]
         if len(sat) > 0:
             se_s, sj_s = _rescore_fp32_subset(
                 sat, pq_np, pt_np, po_np, pl_np,
