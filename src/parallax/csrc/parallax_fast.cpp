@@ -53,6 +53,11 @@ static inline void _parallax_parallel_chunks(int32_t n_items, int32_t chunk, Wor
 #endif
 }
 
+static constexpr float TCONF_SQRT_LUT[8] = {
+    1.0f, 0.0f, 0.40824829f, 0.57735027f, 0.70710678f, 0.81649658f, 0.91287093f, 1.0f
+};
+static constexpr int32_t TCONF_SQRT_Q8[8] = {256, 0, 105, 148, 181, 209, 234, 256};
+
 extern "C" {
 
 int32_t parallax_native_abi_version() { return 11; }
@@ -225,7 +230,7 @@ void fsw3_dual_int16_avx512(
                             m3d_row_l[lane] = m3d_q + (int)(q_3di_flat[qp] & 0x1F) * 20;
                             prof_row_l[lane] = (q_3di_prof_flat != nullptr) ? (q_3di_prof_flat + qp * 20) : nullptr;
                             int32_t aq = (int32_t)std::lround(q_alpha_flat[qp] * 256.0f);
-                            al_q8[lane] = aq; om_q8[lane] = 256 - aq;
+                            al_q8[lane] = aq; (void)om_q8;
                             bi_q[lane] = (int32_t)std::lround(q_bias_flat[qp] * SC);
                         }
                     } else { qa_l[lane] = 22; }
@@ -278,10 +283,13 @@ void fsw3_dual_int16_avx512(
                                             int32_t tb_q = ((int32_t)t_bias_flat[tj] * 41 + 32) >> 6;
                                             bi = (bi + tb_q + 1) >> 1;
                                         }
-                                        int t3d = (int)(t_3di_flat[tj] & 0x1F);
+                                        uint8_t t3_raw = t_3di_flat[tj];
+                                        int t3d = (int)(t3_raw & 0x1F);
+                                        int32_t aq_eff = (aq * TCONF_SQRT_Q8[(t3_raw >> 5) & 7] + 128) >> 8;
+                                        if (aq_eff > 256) aq_eff = 256;
                                         int32_t s3_raw = (prof_row_l[lane] != nullptr) ? ((int32_t)prof_row_l[lane][t3d] << 1) : (int32_t)m3d_row_l[lane][t3d];
                                         int32_t s3 = s3_raw - bi;
-                                        sj_arr[lane] = (int16_t)((om_q8[lane] * s_evo + aq * s3 + 128) >> 8);
+                                        sj_arr[lane] = (int16_t)(((256 - aq_eff) * s_evo + aq_eff * s3 + 128) >> 8);
                                     } else { sj_arr[lane] = (int16_t)s_evo; }
                                 }
                             }
@@ -460,7 +468,7 @@ void fsw3_dual_int16_avx512(
                             m3d_row_l[lane] = m3d_q + (int)(q_3di_flat[qp] & 0x1F) * 20;
                             prof_row_l[lane] = (q_3di_prof_flat != nullptr) ? (q_3di_prof_flat + qp * 20) : nullptr;
                             int32_t aq = (int32_t)std::lround(q_alpha_flat[qp] * 256.0f);
-                            al_q8[lane] = aq; om_q8[lane] = 256 - aq;
+                            al_q8[lane] = aq; (void)om_q8;
                             bi_q[lane] = (int32_t)std::lround(q_bias_flat[qp] * SC);
                         }
                     } else { qa_l[lane] = 22; }
@@ -513,10 +521,13 @@ void fsw3_dual_int16_avx512(
                                             int32_t tb_q = ((int32_t)t_bias_flat[tj] * 41 + 32) >> 6;
                                             bi = (bi + tb_q + 1) >> 1;
                                         }
-                                        int t3d = (int)(t_3di_flat[tj] & 0x1F);
+                                        uint8_t t3_raw = t_3di_flat[tj];
+                                        int t3d = (int)(t3_raw & 0x1F);
+                                        int32_t aq_eff = (aq * TCONF_SQRT_Q8[(t3_raw >> 5) & 7] + 128) >> 8;
+                                        if (aq_eff > 256) aq_eff = 256;
                                         int32_t s3_raw = (prof_row_l[lane] != nullptr) ? ((int32_t)prof_row_l[lane][t3d] << 1) : (int32_t)m3d_row_l[lane][t3d];
                                         int32_t s3 = s3_raw - bi;
-                                        sj_arr[lane] = (int16_t)((om_q8[lane] * s_evo + aq * s3 + 128) >> 8);
+                                        sj_arr[lane] = (int16_t)(((256 - aq_eff) * s_evo + aq_eff * s3 + 128) >> 8);
                                     } else { sj_arr[lane] = (int16_t)s_evo; }
                                 }
                             }
@@ -596,7 +607,7 @@ void fsw3_dual_int16_avx512(
                 int cur = i & 7, im2 = (i - 2) & 7, im3 = (i - 3) & 7, im4 = (i - 4) & 7;
                 int aa = q_aa_flat[qs + i];
                 float al = compute_jnt ? q_alpha_flat[qs + i] : 0.0f;
-                float om = 1.0f - al, qbi = compute_jnt ? q_bias_flat[qs + i] : 0.0f;
+                float qbi = compute_jnt ? q_bias_flat[qs + i] : 0.0f;
                 const float* rr = (aa < 20) ? (rvq_cb_T + aa * 64) : nullptr;
                 const float* br = (aa < 20) ? (b62_T + aa * 20) : nullptr;
                 const float* mr = (compute_jnt && al > 0.0f) ? (m3di + (int)(q_3di_flat[qs + i] & 0x1F) * 20) : nullptr;
@@ -616,10 +627,12 @@ void fsw3_dual_int16_avx512(
                         se = br[ta] + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
                            + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
                         if (compute_jnt && al > 0.0f) {
-                            int t3d = (int)(t_3di_flat[tj] & 0x1F);
+                            uint8_t t3_raw = t_3di_flat[tj];
+                            int t3d = (int)(t3_raw & 0x1F);
+                            float al_eff = std::min(1.0f, al * TCONF_SQRT_LUT[(t3_raw >> 5) & 7]);
                             float s3_v = (pr != nullptr) ? ((float)pr[t3d] * 0.0625f) : mr[t3d];
                             float bi = has_tb ? (0.5f * (qbi + (float)t_bias_flat[tj] * 0.02f)) : qbi;
-                            sj = om * se + al * (s3_v - bi);
+                            sj = (1.0f - al_eff) * se + al_eff * (s3_v - bi);
                         } else sj = se;
                     }
 
@@ -722,7 +735,7 @@ void fsw3_dual_fp32_scalar_cpp(
                 if (compute_jnt) { Hjc[0] = 0.0f; Ijc[0] = -1e9f; }
                 int qa = q_aa_flat[qs + i];
                 int q3 = q_3di_flat[qs + i] & 0x1F;
-                float al = q_alpha_flat[qs + i], om = 1.0f - al, qb = q_bias_flat[qs + i];
+                float al = q_alpha_flat[qs + i], qb = q_bias_flat[qs + i];
                 const int8_t* pr = (compute_jnt && al > 0.0f && q_3di_prof_flat != nullptr) ? (q_3di_prof_flat + (qs + i) * 20) : nullptr;
                 float Ee = -1e9f, Ej = -1e9f;
 
@@ -740,10 +753,12 @@ void fsw3_dual_fp32_scalar_cpp(
                            + rvq_cb[(32 + ((rc >> 8) & 15)) * 20 + qa]
                            + rvq_cb[(48 + ((rc >> 12) & 15)) * 20 + qa];
                         if (compute_jnt && al > 0.0f) {
-                            int t3d = (int)(t_3di_flat[tpos] & 0x1F);
+                            uint8_t t3_raw = t_3di_flat[tpos];
+                            int t3d = (int)(t3_raw & 0x1F);
+                            float al_eff = std::min(1.0f, al * TCONF_SQRT_LUT[(t3_raw >> 5) & 7]);
                             float s3_v = (pr != nullptr) ? ((float)pr[t3d] * 0.0625f) : m3di[q3 * 20 + t3d];
                             float bv = has_tb ? (0.5f * (qb + (float)t_bias_flat[tpos] * 0.02f)) : qb;
-                            sj = om * se + al * (s3_v - bv);
+                            sj = (1.0f - al_eff) * se + al_eff * (s3_v - bv);
                         } else sj = se;
                     }
                     float me = Hep1[j - 1];
@@ -1269,7 +1284,7 @@ void fsw3_v2_traceback_batch_cpp(
                 float H_prev = 0.0f;
 
                 int aa = q_aa[i];
-                float al = q_al[i], om = 1.0f - al, qbi = q_bi[i];
+                float al = q_al[i], qbi = q_bi[i];
                 const float* rr = (aa < 20) ? (rvq_cb_T + aa * 64) : nullptr;
                 const float* br = (aa < 20) ? (b62_T + aa * 20) : nullptr;
                 const float* mr = (al > 0.0f) ? (m3di + (int)(q_3d[i] & 0x1F) * 20) : nullptr;
@@ -1325,10 +1340,12 @@ void fsw3_v2_traceback_batch_cpp(
                             uint16_t rc = t_rvq[jm1];
                             float s_evo = br[ta] + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
                                         + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
-                            int t3d = (int)(t_3d[jm1] & 0x1F);
+                            uint8_t t3_raw = t_3d[jm1];
+                            int t3d = (int)(t3_raw & 0x1F);
+                            float al_eff = std::min(1.0f, al * TCONF_SQRT_LUT[(t3_raw >> 5) & 7]);
                             float s3_v = (pr != nullptr) ? ((float)pr[t3d] * 0.0625f) : mr[t3d];
                             float b_val = has_tb ? (0.5f * (qbi + (float)t_bi[jm1] * 0.02f)) : qbi;
-                            s_ij = om * s_evo + al * (s3_v - b_val);
+                            s_ij = (1.0f - al_eff) * s_evo + al_eff * (s3_v - b_val);
                         }
 
                         float prev_m = 0.0f; uint8_t m_src = 1;

@@ -22,8 +22,8 @@ jobs:
       - name: Verify bundled precompiled C++ library loads out of the box and passes tests
         run: |
           python -c "from parallax import dp, prefilter, evalue; from parallax._native_loader import loaded_cpu_lib_path; assert dp._DUAL_LIB is not None and prefilter._FAST_PREF_LIB is not None and evalue._EV_CPP_LIB is not None; print('Bundled native lib:', loaded_cpu_lib_path())"
-          pytest -v tests/test_parallax.py
+          pytest -v tests/
       - name: Verify optional build-native host rebuild and re-test
         run: |
           parallax build-native
-          pytest -v tests/test_parallax.py
+          pytest -v tests/

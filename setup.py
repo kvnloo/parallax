@@ -75,7 +75,7 @@ class ParallaxBuildExt(build_ext):
         out_so = Path(base) / ("parallax/_native/libparallax_cuda.so" if not self.inplace else "libparallax_cuda.so")
         out_so.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
-            nvcc, "-O3", "-cudart", "static", "-Xcompiler", "-fPIC", "-shared", "-std=c++17",
+            nvcc, "-O3", "--fmad=false", "-cudart", "static", "-Xcompiler", "-fPIC", "-shared", "-std=c++17",
             "-gencode", "arch=compute_75,code=sm_75",
             "-gencode", "arch=compute_80,code=sm_80",
             "-gencode", "arch=compute_86,code=sm_86",
@@ -130,10 +130,10 @@ def _make_extensions() -> list[Extension]:
     if sys.platform == "win32":
         return []
     if sys.platform == "darwin":
-        compile_args = ["-O3", "-fPIC", "-std=c++17"]
+        compile_args = ["-O3", "-ffp-contract=off", "-fPIC", "-std=c++17"]
         link_args: list[str] = []
     else:
-        compile_args = ["-O3", "-fPIC", "-fopenmp", "-std=c++17"]
+        compile_args = ["-O3", "-ffp-contract=off", "-fPIC", "-fopenmp", "-std=c++17"]
         link_args = ["-fopenmp"]
     return [
         Extension(

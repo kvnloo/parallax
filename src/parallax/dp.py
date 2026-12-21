@@ -9,6 +9,8 @@ from __future__ import annotations
 import ctypes
 from pathlib import Path
 import numpy as np
+
+_TCONF_SQRT_LUT = np.array([1.0, 0.0, 0.40824829, 0.57735027, 0.70710678, 0.81649658, 0.91287093, 1.0], dtype=np.float32)
 import torch
 from numba import njit, prange
 
@@ -127,10 +129,11 @@ def fsw3_score_pair_numba(
                     + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
                 )
                 if al > 0.0:
-                    t3_s = int(t3d[jm1]) & 0x1F
+                    t3_raw = int(t3d[jm1]); t3_s = t3_raw & 0x1F
+                    al_eff = min(1.0, al * float(_TCONF_SQRT_LUT[(t3_raw >> 5) & 7]))
                     s3_v = (float(q_3di_prof[i, t3_s]) * 0.0625) if has_prof else float(m3di[q3, t3_s])
                     bi = (0.5 * (qbi + tbi[jm1])) if has_tb else qbi
-                    s_ij = one_m_al * s_evo + al * (s3_v - bi)
+                    s_ij = (1.0 - al_eff) * s_evo + al_eff * (s3_v - bi)
                 else:
                     s_ij = s_evo
 
@@ -214,10 +217,11 @@ def fsw3_traceback_pair_numba(
                     + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
                 )
                 if al > 0.0:
-                    t3_s = int(t_3di[jm1]) & 0x1F
+                    t3_raw = int(t_3di[jm1]); t3_s = t3_raw & 0x1F
+                    al_eff = min(1.0, al * float(_TCONF_SQRT_LUT[(t3_raw >> 5) & 7]))
                     s3_v = (float(q_3di_prof[i, t3_s]) * 0.0625) if has_prof else float(m3di[q3, t3_s])
                     bi_v = (0.5 * (qbi + float(t_bias_u8[jm1]) * 0.02)) if has_tb else qbi
-                    s_ij = one_m_al * s_evo + al * (s3_v - bi_v)
+                    s_ij = (1.0 - al_eff) * s_evo + al_eff * (s3_v - bi_v)
                 else:
                     s_ij = s_evo
             prev_m = 0.0; m_src = 1

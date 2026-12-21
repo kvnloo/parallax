@@ -55,7 +55,7 @@ jobs:
       CIBW_TEST_REQUIRES: "pytest"
       CIBW_TEST_COMMAND: >-
         python -c "from parallax import dp, prefilter, evalue; from parallax._native_loader import loaded_cpu_lib_path; assert dp._DUAL_LIB is not None and prefilter._FAST_PREF_LIB is not None and evalue._EV_CPP_LIB is not None; print('Loaded bundled native C++:', loaded_cpu_lib_path())"
-        && pytest -v {project}/tests/test_parallax.py
+        && pytest -v {project}/tests/
     steps:
       - uses: actions/checkout@v4
       - uses: pypa/cibuildwheel@v2.23
@@ -67,6 +67,7 @@ jobs:
           path: wheelhouse/*.whl
 
   publish:
+    if: github.event_name == 'release'
     name: Publish to PyPI
     needs: [build-sdist, build-wheels]
     runs-on: ubuntu-latest

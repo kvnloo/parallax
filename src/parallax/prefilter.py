@@ -389,6 +389,86 @@ if _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_prefilter_unified
     )
     _CUDA_LIB.parallax_cuda_prefilter_unified.restype = ctypes.c_int
     _HAS_CUDA_PREF = True
+    if hasattr(_CUDA_LIB, "parallax_cuda_pack_target_u32_stream"):
+        _CUDA_LIB.parallax_cuda_pack_target_u32_stream.argtypes = [
+            ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        _CUDA_LIB.parallax_cuda_pack_target_u32_stream.restype = ctypes.c_int
+
+_HAS_CUDA_CSR = _HAS_CUDA_PREF and hasattr(_CUDA_LIB, "parallax_cuda_build_seed_table_paged")
+if _HAS_CUDA_CSR:
+    _CUDA_LIB.parallax_cuda_build_seed_table_paged.argtypes = (
+        [ctypes.c_int32] + [ctypes.c_void_p] * 4 + [ctypes.c_int32] * 6 + [ctypes.c_void_p] * 4 + [ctypes.c_int32, ctypes.c_void_p]
+    )
+    _CUDA_LIB.parallax_cuda_build_seed_table_paged.restype = ctypes.c_int
+    _CUDA_LIB.parallax_cuda_prefilter_paged.argtypes = (
+        _CUDA_LIB.parallax_cuda_prefilter_unified.argtypes + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
+    )
+    _CUDA_LIB.parallax_cuda_prefilter_paged.restype = ctypes.c_int
+
+
+def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_params=None) -> dict | None:
+    """Construct the exact transient CSR directly in device memory on the current stream."""
+    import torch
+    offsets = t_gpu["t_offsets"]
+    n_targets = offsets.numel() - 1
+    n_aa = t_gpu["t_aa"].numel()
+    if not _HAS_CUDA_CSR or n_targets < 0 or n_aa >= (1 << 31) or n_targets >= (1 << 31):
+        return None
+    if seed_params is None:
+        seed_params = choose_block_seed_params(n_aa)
+    wm, nm, w3, n3, max_df = seed_params
+    dev = offsets.device
+    names = ("m6", "m6s", "m6a", "m6b", "d5", "d5s")
+    nkeys = (nm,) * 4 + (n3,) * 2
+    need = sum(k + 1 for k in nkeys) * 8 + max(nkeys) * 4 + n_aa * 4 + AA_TO_M11.nbytes
+    page_bits = min(31, (((1 << 32) - n_aa) // max(1, n_targets)).bit_length() - 1)
+    n_pages = n_targets + (n_aa >> page_bits)
+    need += n_pages * 16
+    if need > budget:
+        return None
+    with torch.cuda.device(dev):
+        pages = torch.empty((n_pages, 4), dtype=torch.int32, device=dev)
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        aa2m11 = torch.from_numpy(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)).to(dev)
+        out = {
+            "w_m11": wm, "n_m11_keys": nm, "w_3di": w3, "n_3di_keys": n3, "max_df": max_df,
+            "aa2m11": aa2m11, "page_bits": page_bits, "pages": pages,
+        }
+        scratch = torch.empty(max(nkeys), dtype=torch.int32, device=dev)
+
+        def launch(tbl, ind=None, pt=None):
+            cursor = scratch[:nkeys[tbl]].zero_()
+            rc = _CUDA_LIB.parallax_cuda_build_seed_table_paged(
+                n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                aa2m11.data_ptr(), tbl, wm, nm, w3, n3, max(1, int(stride)), cursor.data_ptr(),
+                ind.data_ptr() if ind is not None else 0, pt.data_ptr() if pt is not None else 0,
+                pages.data_ptr(), page_bits, stream,
+            )
+            if rc:
+                raise RuntimeError(f"CUDA posting-table kernel failed with error {rc}")
+            return cursor
+
+        for table, name in enumerate(names):
+            counts = launch(table)
+            if max_df > 0:
+                counts.masked_fill_(counts > max_df, 0)
+            ind = torch.empty(nkeys[table] + 1, dtype=torch.int64, device=dev)
+            ind[0] = 0
+            torch.cumsum(counts, dim=0, dtype=torch.int64, out=ind[1:])
+            out[name + "_ind"] = ind
+        sizes = torch.stack([out[name + "_ind"][-1] for name in names]).tolist()
+        if need + sum(sizes) * 4 > budget:
+            del out, pages, scratch, aa2m11
+            torch.cuda.empty_cache()
+            return None
+        for table, (name, n) in enumerate(zip(names, sizes)):
+            pt = torch.empty(n, dtype=torch.int32, device=dev)
+            if n:
+                launch(table, out[name + "_ind"], pt)
+            out[name + "_t"] = pt
+            out[name + "_p"] = torch.empty(0, dtype=torch.int32, device=dev)
+        return out
 
 
 def build_block_seed_csr(
@@ -470,9 +550,15 @@ def prefilter_unified_cuda(
         n_aa = int(t_gpu["t_aa"].numel())
         tp32 = torch.empty(n_aa, dtype=torch.int32, device=dev)
         tb_ptr = t_gpu["t_bias"].data_ptr() if has_tb else 0
-        rc = _CUDA_LIB.parallax_cuda_pack_target_u32(
-            n_aa, t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(), tb_ptr, tp32.data_ptr(),
-        )
+        _st = torch.cuda.current_stream(dev).cuda_stream
+        if hasattr(_CUDA_LIB, "parallax_cuda_pack_target_u32_stream"):
+            rc = _CUDA_LIB.parallax_cuda_pack_target_u32_stream(
+                n_aa, t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(), tb_ptr, tp32.data_ptr(), _st,
+            )
+        else:
+            rc = _CUDA_LIB.parallax_cuda_pack_target_u32(
+                n_aa, t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(), tb_ptr, tp32.data_ptr(),
+            )
         if rc != 0:
             raise RuntimeError(f"CUDA pack_target_u32 failed with error {rc}")
         csr_gpu["t_pack_u32"] = tp32
@@ -506,9 +592,15 @@ def prefilter_unified_cuda(
     cand_t_g = torch.empty((W, top_k_out), dtype=torch.int32, device=dev)
     cand_s_g = torch.empty((W, top_k_out), dtype=torch.float32, device=dev)
 
+    _stream_cur = torch.cuda.current_stream(dev).cuda_stream
     while True:
         tasks_g = torch.empty((s_win, max_tpw, 2), dtype=torch.int64, device=dev)
-        rc = _CUDA_LIB.parallax_cuda_prefilter_unified(
+        is_paged = "pages" in csr_gpu
+        run_prefilter = (
+            _CUDA_LIB.parallax_cuda_prefilter_paged if is_paged else _CUDA_LIB.parallax_cuda_prefilter_unified
+        )
+        page_args = (csr_gpu["pages"].data_ptr(), csr_gpu["page_bits"], _stream_cur) if is_paged else ()
+        rc = run_prefilter(
             int(W), wq_t.data_ptr(), wo_t.data_ptr(), wl_t.data_ptr(),
             q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
             q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
@@ -526,7 +618,7 @@ def prefilter_unified_cuda(
             int(s_win), int(g_ctas), int(g_tk), int(max_tpw), int(max_fin),
             tasks_g.data_ptr(), ntasks_g.data_ptr(), cursors_g.data_ptr(),
             ghist_g.data_ptr(), gnfin_g.data_ptr(), gft_g.data_ptr(), gfs_g.data_ptr(), ovf_g.data_ptr(),
-            b1_scr.data_ptr(), b2_scr.data_ptr(), cand_t_g.data_ptr(), cand_s_g.data_ptr(),
+            b1_scr.data_ptr(), b2_scr.data_ptr(), cand_t_g.data_ptr(), cand_s_g.data_ptr(), *page_args,
         )
         if rc < 0:
             # Lossless task-buffer resize on overflow (e.g., ultra-long blastp query)

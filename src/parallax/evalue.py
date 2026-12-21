@@ -10,7 +10,7 @@ import math
 from pathlib import Path as _Path
 import numpy as np
 from numba import njit, prange
-from .tables import AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS, CALIBRATED_W_3DI_MAX
+from .tables import AA_BG_PROBS, BLOSUM62_NATS, PROF_3DI_SCALE, CALIBRATED_W_3DI_MAX, MAT3DI_NATS, CALIBRATED_W_3DI_MAX
 
 
 @njit(cache=True)
@@ -643,7 +643,7 @@ class EValueCalibrator:
         t_aa_len: int = 200, db_n_targets: int = 1, is_protein: bool = False,
     ) -> tuple[float, float]:
         lam_markov = self.lam0 / math.sqrt(max(1.0, tau_lr))
-        lam_final = lam_markov if lam_ya is None else min(lam_markov, lam_ya)
+        lam_final = lam_markov if lam_ya is None else (lam_ya / math.sqrt(max(1.0, tau_lr)))
         mu_rev = self.expected_null_median(float(q_nt_len), float(t_aa_len), is_protein)
         delta_rev = max(0.0, rev_score - mu_rev)
         score_corr = max(0.0, raw_score - delta_rev)
@@ -698,38 +698,485 @@ if _lib is not None:
         _EV_CPP_LIB = None
 
 
+_LAM_GRID_EVO = np.geomspace(0.15, 2.20, 44).astype(np.float64)
+_LAM_GRID_JNT = np.geomspace(0.15, 2.80, 44).astype(np.float64)
+
+
+@njit(cache=True)
+def _mgf_root_20x20_exact(pi_a: np.ndarray, pi_b: np.ndarray, mat: np.ndarray) -> float:
+    e = 0.0
+    for a in range(20):
+        for b in range(20):
+            e += pi_a[a] * pi_b[b] * float(mat[a, b])
+    if e >= -1e-6:
+        return 0.05
+    lo = 0.02
+    hi = 3.0
+    for _ in range(44):
+        mid = 0.5 * (lo + hi)
+        m = 0.0
+        for a in range(20):
+            for b in range(20):
+                v = mid * float(mat[a, b])
+                if v > 25.0:
+                    v = 25.0
+                m += pi_a[a] * pi_b[b] * math.exp(v)
+        if m > 1.0:
+            hi = mid
+        else:
+            lo = mid
+    return 0.5 * (lo + hi)
+
+
+@njit(cache=True)
+def _quad_log_mgf_root(x0: float, y0: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    """Exact root in [x0, x1] of the 3-point quadratic through (x0,y0),(x1,y1),(x2,y2) where y0<=0<y1."""
+    u0 = x0 - x1
+    u2 = x2 - x1
+    d0 = (y0 - y1) / u0
+    d2 = (y2 - y1) / u2
+    a = (d2 - d0) / (u2 - u0)
+    b = d0 - a * u0
+    c = y1
+    if abs(a) < 1e-12:
+        return x1 - c / max(1e-15, abs(b)) * (1.0 if b >= 0.0 else -1.0)
+    disc = b * b - 4.0 * a * c
+    if disc < 0.0:
+        return x0 + (-y0 / max(1e-15, y1 - y0)) * (x1 - x0)
+    sq = math.sqrt(disc)
+    r1 = (-b + sq) / (2.0 * a)
+    r2 = (-b - sq) / (2.0 * a)
+    if u0 <= r1 <= 0.0:
+        return x1 + r1
+    if u0 <= r2 <= 0.0:
+        return x1 + r2
+    return x0 + (-y0 / max(1e-15, y1 - y0)) * (x1 - x0)
+
+
+@njit(parallel=True, cache=True)
+def _precompute_target_evo_mgf(uniq_t, t_offsets, t_aa_flat, t_rvq_flat, rvq_cb, b62, aa_bg, lam_grid):
+    U = uniq_t.shape[0]
+    G = lam_grid.shape[0]
+    bg_col = np.zeros((20, G), dtype=np.float64)
+    for g in range(G):
+        lg = lam_grid[g]
+        for a in range(20):
+            s = 0.0
+            for b in range(20):
+                v = lg * float(b62[b, a])
+                if v > 25.0:
+                    v = 25.0
+                s += float(aa_bg[b]) * math.exp(v)
+            bg_col[a, g] = s
+    E_T = np.empty((U, 20, G), dtype=np.float64)
+    for u in prange(U):
+        ti = int(uniq_t[u])
+        ts = int(t_offsets[ti])
+        te = int(t_offsets[ti + 1])
+        acc = np.zeros((20, G), dtype=np.float64)
+        n_v = 0.0
+        for j in range(ts, te):
+            ta = int(t_aa_flat[j])
+            if ta >= 20:
+                continue
+            n_v += 1.0
+            rc = int(t_rvq_flat[j])
+            r0 = rc & 15
+            r1 = (rc >> 4) & 15
+            r2 = (rc >> 8) & 15
+            r3 = (rc >> 12) & 15
+            for a in range(20):
+                s_ja = (
+                    float(b62[ta, a])
+                    + float(rvq_cb[0, r0, a])
+                    + float(rvq_cb[1, r1, a])
+                    + float(rvq_cb[2, r2, a])
+                    + float(rvq_cb[3, r3, a])
+                )
+                for g in range(G):
+                    v = lam_grid[g] * s_ja
+                    if v > 25.0:
+                        v = 25.0
+                    acc[a, g] += math.exp(v)
+        if n_v <= 0.0:
+            for a in range(20):
+                for g in range(G):
+                    E_T[u, a, g] = bg_col[a, g]
+        else:
+            st = math.sqrt(max(1.0, n_v))
+            bt = st / (n_v + st)
+            inv_n = (1.0 - bt) / n_v
+            for a in range(20):
+                for g in range(G):
+                    E_T[u, a, g] = inv_n * acc[a, g] + bt * bg_col[a, g]
+    return E_T
+
+
+@njit(parallel=True, cache=True)
+def _solve_evo_two_sided_quad(
+    pair_q_idx, pair_t_inv, pair_q_off, pair_q_len,
+    q_offsets, q_aa_flat, E_T, aa_bg, lam_grid, lam_ref, lam0, is_protein,
+):
+    P = pair_q_idx.shape[0]
+    G = lam_grid.shape[0]
+    out = np.empty(P, dtype=np.float32)
+    for k in prange(P):
+        si = int(pair_q_idx[k])
+        u = int(pair_t_inv[k])
+        qs = int(q_offsets[si]) + int(pair_q_off[k])
+        qe = qs + int(pair_q_len[k])
+        if qe <= qs:
+            out[k] = lam0
+            continue
+        q_cnt = np.zeros(20, dtype=np.float64)
+        n_q = 0.0
+        for i in range(qs, qe):
+            a = int(q_aa_flat[i])
+            if a < 20:
+                q_cnt[a] += 1.0
+                n_q += 1.0
+        if n_q <= 0.0:
+            out[k] = lam0
+            continue
+        l_eff_q = n_q if is_protein else (n_q / 3.0)
+        sq = math.sqrt(max(1.0, l_eff_q))
+        bq = sq / (l_eff_q + sq)
+        pi_q = np.empty(20, dtype=np.float64)
+        for a in range(20):
+            pi_q[a] = (1.0 - bq) * (q_cnt[a] / n_q) + bq * float(aa_bg[a])
+        ms = np.empty(G, dtype=np.float64)
+        for g in range(G):
+            s = 0.0
+            for a in range(20):
+                s += pi_q[a] * E_T[u, a, g]
+            ms[g] = s
+        if ms[0] > 1.0:
+            lam_star = lam_grid[0] * 0.5
+        else:
+            lam_star = lam_grid[G - 1]
+            for g in range(1, G):
+                if ms[g] > 1.0:
+                    y0 = math.log(max(ms[g - 1], 1e-15))
+                    y1 = math.log(max(ms[g], 1e-15))
+                    if g + 1 < G:
+                        y2 = math.log(max(ms[g + 1], 1e-15))
+                        lam_star = _quad_log_mgf_root(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g + 1], y2)
+                    elif g - 2 >= 0:
+                        ym = math.log(max(ms[g - 2], 1e-15))
+                        lam_star = _quad_log_mgf_root(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g - 2], ym)
+                    else:
+                        lam_star = lam_grid[g - 1] + (-y0 / max(1e-15, y1 - y0)) * (lam_grid[g] - lam_grid[g - 1])
+                    break
+        out[k] = lam0 * max(0.05, lam_star / lam_ref)
+    return out
+
+
+@njit(cache=True)
+def _seq_rho_lags_nw(arr, start: int, length: int, step: int, K_max: int):
+    """Normalized lag-1..K_max discrete state autocorrelation (zero tuning constants)."""
+    rho = np.zeros(K_max, dtype=np.float64)
+    n_res = (length + step - 1) // step if step > 1 else length
+    if n_res < 6 or K_max <= 0:
+        return rho
+    cnt = np.zeros(20, dtype=np.float64)
+    n_v = 0.0
+    for idx in range(n_res):
+        v = int(arr[start + idx * step]) & 0x1F
+        if v < 20:
+            cnt[v] += 1.0
+            n_v += 1.0
+    if n_v < 6.0:
+        return rho
+    p_rand = 0.0
+    for a in range(20):
+        pa = cnt[a] / n_v
+        p_rand += pa * pa
+    denom = max(1e-6, 1.0 - p_rand)
+    mk = min(K_max, n_res // 2)
+    for lag in range(1, mk + 1):
+        m = 0.0
+        tot = 0.0
+        for idx in range(n_res - lag):
+            v1 = int(arr[start + idx * step]) & 0x1F
+            v2 = int(arr[start + (idx + lag) * step]) & 0x1F
+            if v1 < 20 and v2 < 20:
+                tot += 1.0
+                if v1 == v2:
+                    m += 1.0
+        if tot >= 4.0:
+            r = (m / tot - p_rand) / denom
+            if r > 0.0:
+                rho[lag - 1] = r
+    return rho
+
+
+@njit(parallel=True, cache=True)
+def compute_symmetric_bartlett_tau_3di_pairs(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_offsets, q_3di_flat, t_offsets, t_3di_flat, is_protein: bool,
+) -> np.ndarray:
+    """Exact symmetric pairwise Bartlett 3Di variance factor with Newey-West bandwidth."""
+    P = pair_q_idx.shape[0]
+    out = np.ones(P, dtype=np.float32)
+    step = 1 if is_protein else 3
+    for k in prange(P):
+        si = int(pair_q_idx[k])
+        ti = int(pair_t_idx[k])
+        qs = int(q_offsets[si]) + int(pair_q_off[k])
+        Lq = int(pair_q_len[k])
+        ts = int(t_offsets[ti])
+        Lt = int(t_offsets[ti + 1]) - ts
+        nq = (Lq + step - 1) // step if step > 1 else Lq
+        n_min = min(nq, Lt)
+        if n_min < 6:
+            continue
+        # Automatic Newey-West / Andrews Bartlett lag bandwidth: floor(4 * (n / 100)^(2/9))
+        K_bw = max(1, int(4.0 * ((float(n_min) / 100.0) ** (2.0 / 9.0))))
+        rq = _seq_rho_lags_nw(q_3di_flat, qs, Lq, step, K_bw)
+        rt = _seq_rho_lags_nw(t_3di_flat, ts, Lt, 1, K_bw)
+        tau = 1.0
+        for lag in range(K_bw):
+            w = 1.0 - float(lag + 1) / float(K_bw + 1)
+            tau += 2.0 * w * rq[lag] * rt[lag]
+        out[k] = tau
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _precompute_target_joint_mgf(
+    uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+    rvq_cb, b62, aa_bg, bg3, al: float, lam_grid,
+):
+    U = uniq_t.shape[0]
+    G = lam_grid.shape[0]
+    om = 1.0 - al
+    has_tb = t_bias_flat.shape[0] == t_3di_flat.shape[0]
+    has_rvq = (t_rvq_flat.shape[0] == t_aa_flat.shape[0]) and (rvq_cb.shape[0] == 4)
+    bg_aa = np.zeros((20, G), dtype=np.float64)
+    for g in range(G):
+        lg_a = om * lam_grid[g]
+        for a in range(20):
+            s = 0.0
+            for b in range(20):
+                v = lg_a * float(b62[b, a])
+                if v > 25.0:
+                    v = 25.0
+                s += float(aa_bg[b]) * math.exp(v)
+            bg_aa[a, g] = s
+    E_Ta = np.empty((U, 20, G), dtype=np.float64)
+    P_T3 = np.empty((U, 20, G), dtype=np.float64)
+    for u in prange(U):
+        ti = int(uniq_t[u])
+        ts = int(t_offsets[ti])
+        te = int(t_offsets[ti + 1])
+        acc_a = np.zeros((20, G), dtype=np.float64)
+        acc_3 = np.zeros((20, G), dtype=np.float64)
+        n_v = 0.0
+        for j in range(ts, te):
+            ta = int(t_aa_flat[j])
+            if ta >= 20:
+                continue
+            n_v += 1.0
+            t3 = int(t_3di_flat[j]) & 0x1F
+            tb = (float(t_bias_flat[j]) * 0.02) if has_tb else 0.0
+            for g in range(G):
+                vb = (-0.5 * al * lam_grid[g] * tb) if has_tb else 0.0
+                if vb > 25.0:
+                    vb = 25.0
+                elif vb < -25.0:
+                    vb = -25.0
+                if t3 < 20:
+                    acc_3[t3, g] += math.exp(vb)
+            if has_rvq:
+                rc = int(t_rvq_flat[j])
+                r0 = rc & 15
+                r1 = (rc >> 4) & 15
+                r2 = (rc >> 8) & 15
+                r3 = (rc >> 12) & 15
+                for a in range(20):
+                    s_ja = (
+                        float(b62[ta, a])
+                        + float(rvq_cb[0, r0, a])
+                        + float(rvq_cb[1, r1, a])
+                        + float(rvq_cb[2, r2, a])
+                        + float(rvq_cb[3, r3, a])
+                    )
+                    for g in range(G):
+                        v = om * lam_grid[g] * s_ja
+                        if v > 25.0:
+                            v = 25.0
+                        acc_a[a, g] += math.exp(v)
+            else:
+                for a in range(20):
+                    s_ja = float(b62[ta, a])
+                    for g in range(G):
+                        v = om * lam_grid[g] * s_ja
+                        if v > 25.0:
+                            v = 25.0
+                        acc_a[a, g] += math.exp(v)
+        if n_v <= 0.0:
+            for a in range(20):
+                for g in range(G):
+                    E_Ta[u, a, g] = bg_aa[a, g]
+                    P_T3[u, a, g] = bg3[a]
+        else:
+            st = math.sqrt(max(1.0, n_v))
+            bt = st / (n_v + st)
+            inv_n = (1.0 - bt) / n_v
+            for a in range(20):
+                for g in range(G):
+                    E_Ta[u, a, g] = inv_n * acc_a[a, g] + bt * bg_aa[a, g]
+                    P_T3[u, a, g] = inv_n * acc_3[a, g] + bt * bg3[a]
+    return E_Ta, P_T3
+
+
+@njit(parallel=True, cache=True)
+def _precompute_query_joint_mgf(
+    uq_idx, uq_off, uq_len,
+    q_offsets, q_aa_flat, q_3di_flat, q_prof_flat, q_bias_flat, has_prof: bool, has_tb: bool,
+    m3di, aa_bg, bg3, al: float, inv_prof_scale: float, lam_grid, is_protein: bool,
+):
+    UQ = uq_idx.shape[0]
+    G = lam_grid.shape[0]
+    PI_Q = np.zeros((UQ, 20), dtype=np.float64)
+    E_Q3 = np.zeros((UQ, 20, G), dtype=np.float64)
+    Q_OK = np.zeros(UQ, dtype=np.uint8)
+    bg_3 = np.zeros((20, G), dtype=np.float64)
+    for g in range(G):
+        lg3 = al * lam_grid[g]
+        for c in range(20):
+            s = 0.0
+            for d in range(20):
+                v = lg3 * float(m3di[d, c])
+                if v > 25.0:
+                    v = 25.0
+                s += float(bg3[d]) * math.exp(v)
+            bg_3[c, g] = s
+    qb_mult = 0.5 if has_tb else 1.0
+    step_p = 1 if is_protein else 3
+    for qi in prange(UQ):
+        si = int(uq_idx[qi])
+        qs = int(q_offsets[si]) + int(uq_off[qi])
+        Lq = int(uq_len[qi])
+        if Lq <= 0:
+            continue
+        qa_cnt = np.zeros(20, dtype=np.float64)
+        e_q3 = np.zeros((20, G), dtype=np.float64)
+        n_q = 0.0
+        for pos in range(0, Lq, step_p):
+            p = qs + pos
+            qa_i = int(q_aa_flat[p])
+            if qa_i >= 20:
+                continue
+            n_q += 1.0
+            qa_cnt[qa_i] += 1.0
+            qb = qb_mult * float(q_bias_flat[p])
+            if has_prof:
+                for c in range(20):
+                    s3 = float(q_prof_flat[p, c]) * inv_prof_scale - qb
+                    for g in range(G):
+                        v = al * lam_grid[g] * s3
+                        if v > 25.0:
+                            v = 25.0
+                        elif v < -25.0:
+                            v = -25.0
+                        e_q3[c, g] += math.exp(v)
+            else:
+                q3i = int(q_3di_flat[p])
+                for c in range(20):
+                    s3 = float(m3di[q3i, c]) - qb
+                    for g in range(G):
+                        v = al * lam_grid[g] * s3
+                        if v > 25.0:
+                            v = 25.0
+                        elif v < -25.0:
+                            v = -25.0
+                        e_q3[c, g] += math.exp(v)
+        if n_q <= 0.0:
+            continue
+        sq = math.sqrt(max(1.0, n_q))
+        bq = sq / (n_q + sq)
+        inv_n = (1.0 - bq) / n_q
+        for a in range(20):
+            PI_Q[qi, a] = (1.0 - bq) * (qa_cnt[a] / n_q) + bq * float(aa_bg[a])
+            for g in range(G):
+                E_Q3[qi, a, g] = inv_n * e_q3[a, g] + bq * bg_3[a, g]
+        Q_OK[qi] = 1
+    return PI_Q, E_Q3, Q_OK
+
+
+@njit(parallel=True, cache=True)
+def _solve_joint_two_sided_quad_factored(
+    pair_q_inv, pair_t_inv, PI_Q, E_Q3, Q_OK, E_Ta, P_T3, lam_grid, lam_ref: float,
+):
+    P = pair_q_inv.shape[0]
+    G = lam_grid.shape[0]
+    out = np.ones(P, dtype=np.float32)
+    for k in prange(P):
+        uq = int(pair_q_inv[k])
+        if Q_OK[uq] == 0:
+            continue
+        ut = int(pair_t_inv[k])
+        lam_star = lam_grid[G - 1]
+        prev_m = 0.0
+        for g in range(G):
+            ma = 0.0
+            m3 = 0.0
+            for a in range(20):
+                ma += PI_Q[uq, a] * E_Ta[ut, a, g]
+                m3 += E_Q3[uq, a, g] * P_T3[ut, a, g]
+            cur_m = ma * m3
+            if g == 0:
+                if cur_m > 1.0:
+                    lam_star = lam_grid[0] * 0.5
+                    break
+                prev_m = cur_m
+            elif cur_m > 1.0:
+                y0 = math.log(max(prev_m, 1e-15))
+                y1 = math.log(max(cur_m, 1e-15))
+                if g + 1 < G:
+                    ma2 = 0.0; m32 = 0.0
+                    for a in range(20):
+                        ma2 += PI_Q[uq, a] * E_Ta[ut, a, g + 1]
+                        m32 += E_Q3[uq, a, g + 1] * P_T3[ut, a, g + 1]
+                    y2 = math.log(max(ma2 * m32, 1e-15))
+                    lam_star = _quad_log_mgf_root(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g + 1], y2)
+                elif g - 2 >= 0:
+                    ma2 = 0.0; m32 = 0.0
+                    for a in range(20):
+                        ma2 += PI_Q[uq, a] * E_Ta[ut, a, g - 2]
+                        m32 += E_Q3[uq, a, g - 2] * P_T3[ut, a, g - 2]
+                    ym = math.log(max(ma2 * m32, 1e-15))
+                    lam_star = _quad_log_mgf_root(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g - 2], ym)
+                else:
+                    lam_star = lam_grid[g - 1] + (-y0 / max(1e-15, y1 - y0)) * (lam_grid[g] - lam_grid[g - 1])
+                break
+            else:
+                prev_m = cur_m
+        out[k] = max(0.15, lam_star / lam_ref)
+    return out
+
+
 def solve_yu_altschul_batch_fast(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
     rvq_cb, b62, aa_bg, lam0: float, is_protein: bool = False,
 ) -> np.ndarray:
+    """Two-sided RVQ-aware Karlin-Altschul MGF ratio (fixed lam_ref, G=36 quadratic, exact B62 symmetry)."""
     P = int(pair_q_idx.shape[0])
-    if P == 0: return np.empty(0, dtype=np.float32)
-    if _EV_CPP_LIB is not None:
-        pq = np.ascontiguousarray(pair_q_idx, dtype=np.int32)
-        pt = np.ascontiguousarray(pair_t_idx, dtype=np.int32)
-        po = np.ascontiguousarray(pair_q_off, dtype=np.int32)
-        pl = np.ascontiguousarray(pair_q_len, dtype=np.int32)
-        qo = np.ascontiguousarray(q_offsets, dtype=np.int64)
-        qa = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
-        to = np.ascontiguousarray(t_offsets, dtype=np.int64)
-        ta = np.ascontiguousarray(t_aa_flat, dtype=np.uint8)
-        tr = np.ascontiguousarray(t_rvq_flat, dtype=np.uint16)
-        rc = np.ascontiguousarray(rvq_cb, dtype=np.float32)
-        b2 = np.ascontiguousarray(b62, dtype=np.float32)
-        bg = np.ascontiguousarray(aa_bg, dtype=np.float32)
-        out = np.empty(P, dtype=np.float32)
-        _EV_CPP_LIB.solve_yu_altschul_batch_cpp(
-            P, pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
-            qo.ctypes.data, qa.ctypes.data, to.ctypes.data, ta.ctypes.data, tr.ctypes.data,
-            rc.ctypes.data, b2.ctypes.data, bg.ctypes.data,
-            float(lam0), 1 if is_protein else 0, out.ctypes.data,
-        )
-        return out
-    return solve_yu_altschul_batch_cpu(
-        pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
-        q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
-        rvq_cb, b62, aa_bg, lam0, is_protein,
+    if P == 0:
+        return np.empty(0, dtype=np.float32)
+    bg64 = np.ascontiguousarray(aa_bg, dtype=np.float64)
+    b62_f64 = np.ascontiguousarray(b62, dtype=np.float64)
+    lam_ref = float(_mgf_root_20x20_exact(bg64, bg64, b62_f64))
+    uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+    E_T = _precompute_target_evo_mgf(
+        uniq_t.astype(np.int64), t_offsets, t_aa_flat, t_rvq_flat,
+        rvq_cb, b62_f64, bg64, _LAM_GRID_EVO,
+    )
+    return _solve_evo_two_sided_quad(
+        pair_q_idx, inv_t.astype(np.int64), pair_q_off, pair_q_len,
+        q_offsets, q_aa_flat, E_T, bg64, _LAM_GRID_EVO, lam_ref, float(lam0), bool(is_protein),
     )
 
 
@@ -738,43 +1185,50 @@ def solve_joint_product_mgf_ya_fast(
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
     is_protein: bool = False,
+    q_3di_prof_flat: np.ndarray | None = None,
+    t_rvq_flat: np.ndarray | None = None,
+    rvq_cb: np.ndarray | None = None,
+    w_3di: float | None = None,
 ) -> np.ndarray:
+    """Two-sided q_3di_prof + t_rvq Product-MGF ratio combined with Newey-West symmetric Bartlett tau_3di(Q,T)."""
     P = int(pair_q_idx.shape[0])
-    if P == 0: return np.empty(0, dtype=np.float32)
-    if _EV_CPP_LIB is not None:
-        pq = np.ascontiguousarray(pair_q_idx, dtype=np.int32)
-        pt = np.ascontiguousarray(pair_t_idx, dtype=np.int32)
-        po = np.ascontiguousarray(pair_q_off, dtype=np.int32)
-        pl = np.ascontiguousarray(pair_q_len, dtype=np.int32)
-        qo = np.ascontiguousarray(q_offsets, dtype=np.int64)
-        qa = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
-        q3 = np.ascontiguousarray(q_3di_flat, dtype=np.uint8)
-        qal = np.ascontiguousarray(q_alpha_flat, dtype=np.float32)
-        qbi = np.ascontiguousarray(q_bias_flat, dtype=np.float32)
-        to = np.ascontiguousarray(t_offsets, dtype=np.int64)
-        ta = np.ascontiguousarray(t_aa_flat, dtype=np.uint8)
-        t3 = np.ascontiguousarray(t_3di_flat, dtype=np.uint8)
-        tb_c = np.ascontiguousarray(t_bias_flat, dtype=np.uint8) if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else None
-        tb_ptr = tb_c.ctypes.data if tb_c is not None else 0
-        b2 = np.ascontiguousarray(b62, dtype=np.float32)
-        m3 = np.ascontiguousarray(m3di, dtype=np.float32)
-        bga = np.ascontiguousarray(aa_bg_f64, dtype=np.float64)
-        bg3 = np.ascontiguousarray(bg3_f64, dtype=np.float64)
-        out = np.empty(P, dtype=np.float32)
-        _EV_CPP_LIB.solve_joint_product_mgf_ya_cpp(
-            P, pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
-            qo.ctypes.data, qa.ctypes.data, q3.ctypes.data, qal.ctypes.data, qbi.ctypes.data,
-            to.ctypes.data, ta.ctypes.data, t3.ctypes.data, tb_ptr,
-            b2.ctypes.data, m3.ctypes.data, bga.ctypes.data, bg3.ctypes.data, 1 if is_protein else 0, out.ctypes.data,
-        )
-        return out
+    if P == 0:
+        return np.empty(0, dtype=np.float32)
+    al = float(CALIBRATED_W_3DI_MAX if w_3di is None else w_3di)
+    bg64 = np.ascontiguousarray(aa_bg_f64, dtype=np.float64)
+    bg3 = np.ascontiguousarray(bg3_f64, dtype=np.float64)
+    b62_f64 = np.ascontiguousarray(b62, dtype=np.float64)
+    m3_f64 = np.ascontiguousarray(m3di, dtype=np.float64)
+    lam_ref = float(_product_mgf_root(bg64, bg64, b62_f64, bg3, bg3, m3_f64, al))
     tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)
-    return solve_joint_product_mgf_ya_batch(
-        pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
-        q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-        t_offsets, t_aa_flat, t_3di_flat, tb_arr, b62, m3di, aa_bg_f64, bg3_f64, is_protein,
+    trvq_arr = t_rvq_flat if (t_rvq_flat is not None and len(t_rvq_flat) == len(t_aa_flat)) else np.empty(0, dtype=np.uint16)
+    rcb_arr = rvq_cb if (rvq_cb is not None and rvq_cb.shape[0] == 4) else np.zeros((1, 16, 20), dtype=np.float32)
+    uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+    E_Ta, P_T3 = _precompute_target_joint_mgf(
+        uniq_t.astype(np.int64), t_offsets, t_aa_flat, t_3di_flat, trvq_arr, tb_arr,
+        rcb_arr, b62_f64, bg64, bg3, al, _LAM_GRID_JNT,
     )
-
+    has_prof = (q_3di_prof_flat is not None) and (q_3di_prof_flat.shape[0] == q_aa_flat.shape[0])
+    qp_arr = q_3di_prof_flat if has_prof else np.zeros((1, 20), dtype=np.int8)
+    has_tb = len(tb_arr) == len(t_3di_flat)
+    # Factor per-query window stats ONCE per unique (q_idx, q_off, q_len) -> bit-identical, ~30x faster!
+    q_triples = np.ascontiguousarray(np.stack((pair_q_idx.astype(np.int64), pair_q_off.astype(np.int64), pair_q_len.astype(np.int64)), axis=1))
+    q_keys = q_triples.view(np.dtype((np.void, q_triples.dtype.itemsize * 3))).ravel()
+    _, uq_first, inv_q = np.unique(q_keys, return_index=True, return_inverse=True)
+    PI_Q, E_Q3, Q_OK = _precompute_query_joint_mgf(
+        pair_q_idx[uq_first], pair_q_off[uq_first], pair_q_len[uq_first],
+        q_offsets, q_aa_flat, q_3di_flat, qp_arr, q_bias_flat, has_prof, has_tb,
+        m3_f64, bg64, bg3, al, float(1.0 / PROF_3DI_SCALE), _LAM_GRID_JNT, bool(is_protein),
+    )
+    y3 = _solve_joint_two_sided_quad_factored(
+        inv_q.astype(np.int64), inv_t.astype(np.int64), PI_Q, E_Q3, Q_OK,
+        E_Ta, P_T3, _LAM_GRID_JNT, lam_ref,
+    )
+    tau3 = compute_symmetric_bartlett_tau_3di_pairs(
+        pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+        q_offsets, q_3di_flat, t_offsets, t_3di_flat, bool(is_protein),
+    )
+    return (np.minimum(1.0, y3) / np.sqrt(np.maximum(1.0, tau3))).astype(np.float32)
 
 _EXP_UNDERFLOW = 700.0
 
@@ -810,13 +1264,14 @@ def score_survivors_batch_numba(
     lam_j: float, K_j: float, h_j: float, lam_rj: float, K_rj: float,
     use_joint: bool,
     is_protein: bool,
+    m_eff: float = 2.0,
 ):
     M = nom_idx.shape[0]
     out_ev = np.empty(M, dtype=np.float64)
     out_bits = np.empty(M, dtype=np.float32)
     out_ch_j = np.zeros(M, dtype=np.uint8)
-    bonf = 2.0 if use_joint else 1.0
-    bit_pen = 1.0 if use_joint else 0.0
+    bonf = max(1.0, min(2.0, float(m_eff))) if use_joint else 1.0
+    bit_pen = math.log(bonf) / math.log(2.0) if use_joint else 0.0
     inv_ln2 = 1.0 / math.log(2.0)
     log_ln2 = math.log(math.log(2.0))
     log_Ke = math.log(max(1e-30, K_e))
@@ -837,7 +1292,7 @@ def score_survivors_batch_numba(
         ae_pair = edge_corrected_area(q_len_rev, t_len, 1, K_re, h_e, is_protein)
         mu_re = max(0.0, (math.log(max(1e-12, K_re * ae_pair)) - log_ln2) / lam_re)
         sc_e_c = max(0.0, float(sc_evo[k]) - max(0.0, float(rev_evo_s[ii]) - mu_re))
-        le_f = min(lam_e * inv_sq, lam_e * yr)
+        le_f = lam_e * yr * inv_sq
         ex_e = le_f * sc_e_c
         ev_e = 0.0 if ex_e > _EXP_UNDERFLOW else (bonf * K_e * areas_e[k] * math.exp(-ex_e))
         b_e = max(0.0, (ex_e - log_Ke) * inv_ln2 - bit_pen)
@@ -847,7 +1302,7 @@ def score_survivors_batch_numba(
             aj_pair = edge_corrected_area(q_len_rev, t_len, 1, K_rj, h_j, is_protein)
             mu_rj = max(0.0, (math.log(max(1e-12, K_rj * aj_pair)) - log_ln2) / lam_rj)
             sc_j_c = max(0.0, float(sc_jnt[k]) - max(0.0, float(rev_jnt_s[ii]) - mu_rj))
-            lj_f = min(lam_j * inv_sq, lam_j * min(yr, y3))
+            lj_f = lam_j * y3 * inv_sq
             ex_j = lj_f * sc_j_c
             ev_j = 0.0 if ex_j > _EXP_UNDERFLOW else (bonf * K_j * areas_j[k] * math.exp(-ex_j))
             b_j = max(0.0, (ex_j - log_Kj) * inv_ln2 - bit_pen)

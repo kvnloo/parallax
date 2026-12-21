@@ -37,18 +37,19 @@ import torch
 
 from ._defaults import DEFAULT_BLOCK_AA_LIMIT, DEFAULT_CHUNK_NT
 from .tables import (
+    BLOSUM62_KL_NATS, PROF_3DI_SCALE,
     AA_ALPHABET, AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS,
     CALIBRATED_W_3DI_MAX, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS,
     CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN,
     dna_to_2strand_codons, protein_to_aa_idx, get_codon_table,
 )
 from .quantize import (
-    encode_rvq_4x16, fit_pq60, encode_pq60, pq60_topk_cosine, pq60_topk_windows_cosine, PQ_M,
+    encode_rvq_4x16, fit_pq60, encode_pq60, pq60_topk_cosine, pq60_topk_windows_cosine, PQ_M, pq_m_for_dim,
 )
 from .esm3di import FastESM3DiRunner
 from .prefilter import (
     AA_TO_M11, N_M11_6, N_3DI_5,
-    choose_block_seed_params, build_block_seed_csr,
+    choose_block_seed_params, build_block_seed_csr, build_block_seed_csr_cuda,
     prefilter_unified_fast, prefilter_unified_cuda, _HAS_CUDA_PREF,
 )
 from .dp import (
@@ -65,14 +66,14 @@ from .evalue import (
 )
 
 # Pure-MIT pretrained weights archive (weights unchanged from v0.9.0; v0.10.0 calibration is bundled in _data/)
-DEFAULT_MODEL_NAME = "parallax_esm35m_v09"
+DEFAULT_MODEL_NAME = "parallax_prostt5_v11"
 DEFAULT_MODEL_URL = (
-    "https://github.com/openevidence/parallax/releases/download/v0.9.0/"
-    "parallax_esm35m_v0.9.0.tar.gz"
+    "https://github.com/openevidence/parallax/releases/download/v0.11.0/"
+    "parallax_prostt5_v11.tar.gz"
 )
-DEFAULT_MODEL_SHA256 = "9a7ce3557ec57c3ba88801846a494a28410800834824ef5c03cedc1cad2ac3fe"
-SCORING_VERSION = 10
-VERSIONED_ALP_FILENAME = "alp_dual_v102.json"
+DEFAULT_MODEL_SHA256 = "3e3fd61037f6473d33578d2b0134d72397905490d16aec34fbe2b31306973cff"
+SCORING_VERSION = 11
+VERSIONED_ALP_FILENAME = "alp_dual_v11.json"
 _BUNDLED_ALP_PATH = Path(__file__).resolve().parent / "_data" / VERSIONED_ALP_FILENAME
 
 # Uniform tiling & retrieval constants (identical across all query lengths and DB sizes)
@@ -338,7 +339,15 @@ class ParallaxModels:
             self.cal_joint = EValueCalibrator.from_dict(alp["joint"])
             self.cal_evo_blastp = EValueCalibrator.from_dict(alp["evo_blastp"]) if "evo_blastp" in alp else self.cal_evo
             self.cal_joint_blastp = EValueCalibrator.from_dict(alp["joint_blastp"]) if "joint_blastp" in alp else self.cal_joint
+            self.w_3di_max = float(alp.get("w_3di_max", CALIBRATED_W_3DI_MAX))
+            self.c_cal = float(alp.get("c_cal", 0.6826))
+            self.m_eff_blastx = float(alp.get("m_eff_blastx", 2.0))
+            self.m_eff_blastp = float(alp.get("m_eff_blastp", 2.0))
         else:
+            self.w_3di_max = float(CALIBRATED_W_3DI_MAX)
+            self.c_cal = 0.6826
+            self.m_eff_blastx = 2.0
+            self.m_eff_blastp = 2.0
             self.cal_evo = EValueCalibrator(lam0=0.9009999999999998, K0=0.09688397837900652, fs_pen=CALIBRATED_FS, h_entropy=0.3862737419312173, lam_rev=0.76, K_rev=0.04515920204416465)
             self.cal_joint = EValueCalibrator(lam0=0.15, K0=3.4391174701713346e-07, fs_pen=CALIBRATED_FS_J, h_entropy=0.6560569412327446, lam_rev=0.36, K_rev=0.00014496471226033882)
             self.cal_evo_blastp = EValueCalibrator(lam0=0.8419999999999999, K0=0.025845612533191974, fs_pen=CALIBRATED_FS, h_entropy=0.3862737419312173, lam_rev=0.71, K_rev=0.015575542633879023)
@@ -415,6 +424,18 @@ class ParallaxBlock:
             }
         return self._host_contig
 
+    def _target_views(self) -> dict:
+        """Read-only mapped target views (public get_host_arrays() remains writable)."""
+        if self._host_contig is not None:
+            return self._host_contig
+        return {
+            "t_offsets": np.ascontiguousarray(self.t_offsets, dtype=np.int64),
+            "t_aa": np.ascontiguousarray(self.t_aa, dtype=np.uint8),
+            "t_3di": np.ascontiguousarray(self.t_3di, dtype=np.uint8),
+            "t_rvq": np.ascontiguousarray(self.t_rvq, dtype=np.uint16),
+            "t_bias": np.ascontiguousarray(self.t_bias, dtype=np.uint8),
+        }
+
     def get_transient_csr(self, stride: int = 1) -> dict:
         if self._csr_cpu is not None:
             return self._csr_cpu
@@ -431,7 +452,7 @@ class ParallaxBlock:
                 csr[f"{nm}_p"] = np.ascontiguousarray(np.load(self.block_dir / f"{nm}_p.npy"), dtype=np.uint32)
             self._csr_cpu = csr
             return csr
-        ha = self.get_host_arrays()
+        ha = self._target_views()
         self._csr_cpu = build_block_seed_csr(ha["t_offsets"], ha["t_aa"], ha["t_3di"], self.total_aa, stride=stride)
         return self._csr_cpu
 
@@ -448,20 +469,21 @@ class ParallaxBlock:
         self._gpu_dp_tried = True
         self._gpu_dp_dev = dev_idx
         torch.cuda.set_device(dev_idx)
-        ha = self.get_host_arrays()
+        ha = self._target_views()
         need_bytes = (
             ha["t_offsets"].nbytes + ha["t_aa"].nbytes + ha["t_3di"].nbytes
             + ha["t_rvq"].nbytes + ha["t_bias"].nbytes
         )
+        torch.cuda.empty_cache()
         free_bytes, _ = torch.cuda.mem_get_info(dev_idx)
         if free_bytes < need_bytes + 2 * (1024 ** 3):
             return None
         self._gpu_dp = {
-            "t_offsets": torch.from_numpy(ha["t_offsets"]).to(dev),
-            "t_aa": torch.from_numpy(ha["t_aa"]).to(dev),
-            "t_3di": torch.from_numpy(ha["t_3di"]).to(dev),
-            "t_rvq": torch.from_numpy(ha["t_rvq"].view(np.int16)).to(dev),
-            "t_bias": torch.from_numpy(ha["t_bias"]).to(dev) if len(ha["t_bias"]) else torch.empty(0, dtype=torch.uint8, device=dev),
+            "t_offsets": torch.tensor(ha["t_offsets"], device=dev),
+            "t_aa": torch.tensor(ha["t_aa"], device=dev),
+            "t_3di": torch.tensor(ha["t_3di"], device=dev),
+            "t_rvq": torch.tensor(ha["t_rvq"].view(np.int16), device=dev),
+            "t_bias": torch.tensor(ha["t_bias"], device=dev) if len(ha["t_bias"]) else torch.empty(0, dtype=torch.uint8, device=dev),
         }
         return self._gpu_dp
 
@@ -478,6 +500,22 @@ class ParallaxBlock:
         self._gpu_csr_tried = True
         self._gpu_csr_dev = dev_idx
         torch.cuda.set_device(dev_idx)
+        if self._csr_cpu is None and not self.is_legacy_v1:
+            t_gpu = self.get_gpu_dp(dev)
+            if t_gpu is not None:
+                torch.cuda.empty_cache()
+                free_bytes, _ = torch.cuda.mem_get_info(dev_idx)
+                try:
+                    self._gpu_csr = build_block_seed_csr_cuda(
+                        t_gpu,
+                        free_bytes - 3 * (1024 ** 3),
+                        seed_params=choose_block_seed_params(self.total_aa),
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    self._gpu_csr = None
+                    torch.cuda.empty_cache()
+                if self._gpu_csr is not None:
+                    return self._gpu_csr
         csr = self.get_transient_csr()
         need_bytes = sum(
             csr[f"{nm}_{s}"].nbytes
@@ -488,7 +526,8 @@ class ParallaxBlock:
         free_bytes, _ = torch.cuda.mem_get_info(dev_idx)
         if free_bytes < need_bytes + 3 * (1024 ** 3):
             return None
-        g = {"aa2m11": torch.from_numpy(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)).to(dev)}
+        g = {key: csr[key] for key in ("w_m11", "n_m11_keys", "w_3di", "n_3di_keys", "max_df")}
+        g["aa2m11"] = torch.from_numpy(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)).to(dev)
         for nm in ("m6", "m6s", "m6a", "m6b", "d5", "d5s"):
             g[f"{nm}_ind"] = torch.from_numpy(csr[f"{nm}_ind"]).to(dev)
             g[f"{nm}_t"] = torch.from_numpy(csr[f"{nm}_t"].view(np.int32)).to(dev)
@@ -599,6 +638,7 @@ class ParallaxIndex:
         if man_p.exists():
             man = json.loads(man_p.read_text())
             self.format_version = int(man.get("format_version", 2))
+            self.t_conf_packed = bool(man.get("t_conf_packed", False))
             self.model_sha256 = man.get("model_sha256", "")
             self.t_emb_mean = np.load(self.index_dir / "t_emb_mean.npy")
             pq_cb_p = self.index_dir / "pq_centroids.npy"
@@ -615,6 +655,7 @@ class ParallaxIndex:
         else:
             # Backward-compatible v1 single-directory index
             self.format_version = 1
+            self.t_conf_packed = False
             self.model_sha256 = ""
             self.t_emb_mean = np.load(self.index_dir / "t_emb_mean.npy")
             self.pq_centroids = None
@@ -693,7 +734,7 @@ def _encode_target_block(
             e = min(n_t, s + encode_chunk)
             idxs = canon_ord[s:e]
             sub_aa = [aa_list[int(i)] for i in idxs]
-            s3_t1, _, _, pssm_l, pooled = models.runner.encode_aa_list(sub_aa, need_pssm=True, need_pooled=True)
+            s3_t1, _, conf_l, pssm_l, pooled = models.runner.encode_aa_list(sub_aa, need_pssm=True, need_pooled=True)
             c_aa = []; c_ps = []; spans = []
             for ii, orig_i in enumerate(idxs):
                 oi = int(orig_i)
@@ -703,7 +744,8 @@ def _encode_target_block(
                     continue
                 ps_i = int(t_offsets[oi]); pe_i = int(t_offsets[oi + 1])
                 t_aa[ps_i:pe_i] = aa_arr
-                t_3di[ps_i:pe_i] = s3_t1[ii]
+                t3_code = (1 + np.clip(np.rint(conf_l[ii] * 6.0).astype(np.int32), 0, 6)).astype(np.uint8)
+                t_3di[ps_i:pe_i] = (s3_t1[ii] & np.uint8(0x1F)) | (t3_code << np.uint8(5))
                 c_aa.append(aa_arr); c_ps.append(pssm_l[ii]); spans.append((ps_i, pe_i))
             if c_aa:
                 aa_c = torch.from_numpy(np.concatenate(c_aa).astype(np.int64)).to(dev).clamp(max=19)
@@ -871,6 +913,7 @@ def index(
 
     manifest = {
         "format_version": 2,
+        "t_conf_packed": True,
         "n_blocks": block_id,
         "total_targets": total_targets,
         "total_aa": total_aa,
@@ -1075,7 +1118,7 @@ def _chain_and_emit_chunk(
     q_prof = qdata.get("q_3di_prof")
     for bid, ch_map in by_bid.items():
         blk = idx.blocks[bid]
-        ha = blk.get_host_arrays()
+        ha = blk._target_views()
         t_gpu = blk.get_gpu_dp(models.device) if use_gpu else None
         use_gpu_blk = use_gpu and (t_gpu is not None) and (q_gpu is not None)
         for is_j, items in ch_map.items():
@@ -1169,13 +1212,13 @@ def _search_chunk_against_block(
         return per_q_hits
 
     dev = models.device
-    ha = blk.get_host_arrays()
+    ha = blk._target_views()
     t_gpu = blk.get_gpu_dp(dev) if use_gpu else None
     use_gpu_blk = use_gpu and (t_gpu is not None) and (q_gpu is not None)
 
     t1 = time.perf_counter()
-    csr = blk.get_transient_csr()
     csr_gpu = blk.get_gpu_csr(dev) if use_gpu_blk else None
+    csr = csr_gpu if csr_gpu is not None else blk.get_transient_csr()
 
     # Self-stopping adaptive sparse budget (starts at 128, extends up to max_target_seqs when saturated!)
     k_init = SPARSE_TOP_K
@@ -1223,7 +1266,7 @@ def _search_chunk_against_block(
         w_has = (np.linalg.norm(qdata["win_pooled"], axis=2) > 1e-6).any(axis=1)
         if w_has.any():
             vw = np.nonzero(w_has)[0]
-            top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], DENSE_TOP_K, device=dev)
+            top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs // 2)), device=dev)
             k_eff = top_idx.shape[1]
             if k_eff > 0:
                 d_wids = np.repeat(vw, k_eff)
@@ -1283,7 +1326,9 @@ def _search_chunk_against_block(
     )
     # Self-stopping adaptive extension for windows that filled k_init AND whose k_init-th candidate passed evalue!
     cal_e, cal_j = models.cal_evo, models.cal_joint
-    bonf = 2.0 if use_joint_channel else 1.0
+    w3_cur = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+    m_eff_cur = float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0
+    bonf = max(1.0, min(2.0, m_eff_cur))
     if k_cap > k_init and W > 0:
         sat_w = np.nonzero(cand_t[:, k_init - 1] >= 0)[0]
         if len(sat_w) > 0:
@@ -1354,10 +1399,12 @@ def _search_chunk_against_block(
     tau_per_pair = win_tau[pair_wid]
     inv_sq_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_pair))
     p_areas_e = compute_pair_areas_batch_numba(pair_q, pair_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-    ev_nom_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (cal_e.lam0 * inv_sq_tau) * sc_evo)
+    _LAM_E_UB = 2.41
+    _LAM_J_UB = 1.00
+    ev_nom_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (_LAM_E_UB * cal_e.lam0 * inv_sq_tau) * sc_evo)
     if use_joint_channel:
         p_areas_j = compute_pair_areas_batch_numba(pair_q, pair_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
-        ev_nom_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (cal_j.lam0 * inv_sq_tau) * sc_jnt)
+        ev_nom_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (_LAM_J_UB * cal_j.lam0 * inv_sq_tau) * sc_jnt)
         ev_nom = np.minimum(ev_nom_e, ev_nom_j)
     else:
         p_areas_j = p_areas_e
@@ -1365,7 +1412,7 @@ def _search_chunk_against_block(
         ev_nom = ev_nom_e
 
     if (not use_gpu_blk) and _CPU_DP_IS_INT16:
-        lam_max = max(cal_e.lam0, cal_j.lam0 if use_joint_channel else 0.0)
+        lam_max = max(_LAM_E_UB * cal_e.lam0, (_LAM_J_UB * cal_j.lam0) if use_joint_channel else 0.0)
         q_err_fac = np.exp(np.minimum(50.0, lam_max * (pair_len.astype(np.float64) / 64.0)))
         cand_fp32 = np.nonzero(ev_nom <= (float(evalue) * q_err_fac))[0].astype(np.int64)
         if len(cand_fp32) > 0:
@@ -1375,12 +1422,12 @@ def _search_chunk_against_block(
             )
             sc_evo[cand_fp32] = se_f
             ev_nom_e[cand_fp32] = clamped_exp_evalue(
-                bonf * cal_e.K0 * p_areas_e[cand_fp32], (cal_e.lam0 * inv_sq_tau[cand_fp32]) * se_f,
+                bonf * cal_e.K0 * p_areas_e[cand_fp32], (_LAM_E_UB * cal_e.lam0 * inv_sq_tau[cand_fp32]) * se_f,
             )
             if use_joint_channel:
                 sc_jnt[cand_fp32] = sj_f
                 ev_nom_j[cand_fp32] = clamped_exp_evalue(
-                    bonf * cal_j.K0 * p_areas_j[cand_fp32], (cal_j.lam0 * inv_sq_tau[cand_fp32]) * sj_f,
+                    bonf * cal_j.K0 * p_areas_j[cand_fp32], (_LAM_J_UB * cal_j.lam0 * inv_sq_tau[cand_fp32]) * sj_f,
                 )
                 ev_nom[cand_fp32] = np.minimum(ev_nom_e[cand_fp32], ev_nom_j[cand_fp32])
             else:
@@ -1410,13 +1457,14 @@ def _search_chunk_against_block(
                     qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
                     q_alpha_joint, q_bias, ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
                     BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), idx.bg3, False,
+                    q_3di_prof_flat=qdata.get("q_3di_prof"), t_rvq_flat=ha["t_rvq"], rvq_cb=models.rvq_cb, w_3di=w3_cur,
                 )
         else:
             lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
         s_inv = inv_sq_tau[nom_idx]
-        ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * np.minimum(s_inv, lam_ya_ratio.astype(np.float64)) * sc_evo[nom_idx].astype(np.float64))
+        ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * s_inv * lam_ya_ratio.astype(np.float64) * sc_evo[nom_idx].astype(np.float64))
         if use_joint_channel:
-            ev_l2_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * np.minimum(s_inv, np.minimum(lam_ya_ratio, lam_3d_ratio).astype(np.float64)) * sc_jnt[nom_idx].astype(np.float64))
+            ev_l2_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * s_inv * lam_3d_ratio.astype(np.float64) * sc_jnt[nom_idx].astype(np.float64))
             l2_keep = np.nonzero(np.minimum(ev_l2_e, ev_l2_j) <= evalue)[0]
         else:
             l2_keep = np.nonzero(ev_l2_e <= evalue)[0]
@@ -1485,7 +1533,7 @@ def _search_chunk_against_block(
         lam_ya_ratio, lam_3d_ratio, p_areas_e, p_areas_j,
         cal_e.lam0, cal_e.K0, cal_e.h_entropy, cal_e.lam_rev, cal_e.K_rev,
         cal_j.lam0, cal_j.K0, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev,
-        use_joint_channel, False,
+        use_joint_channel, False, bonf,
     )
 
     pass_i = np.nonzero(ev_arr <= evalue)[0]
@@ -1629,13 +1677,15 @@ def search(
         n_windows_total += len(qdata["win_q_idx"])
         # Constant CALIBRATED_W_3DI_MAX across all residues (Bayesian soft-3Di profile already
         # marginalizes posterior uncertainty; avoids per-residue lambda(alpha_i) drift!)
+        _w3 = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+        _cc = max(0.1, float(getattr(models, "c_cal", 0.6826)))
         q_alpha_joint = (
-            np.full(len(qdata["q_aa"]), CALIBRATED_W_3DI_MAX, dtype=np.float32)
+            (((_w3 / _cc) * np.sqrt(np.clip(qdata["q_conf"], 0.0, 1.0))).astype(np.float32) if getattr(idx, "t_conf_packed", False) else np.full(len(qdata["q_aa"]), _w3, dtype=np.float32))
             if use_joint_channel else np.zeros(len(qdata["q_aa"]), dtype=np.float32)
         )
         # Pinsker-scaled confidence weight for the hard-3Di prefilter (DP keeps constant 0.58 with soft-3Di)
         q_alpha_pref = (
-            (CALIBRATED_W_3DI_MAX * np.sqrt(np.clip(qdata["q_conf"], 0.0, 1.0))).astype(np.float32)
+            (float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX)) * np.sqrt(np.clip(qdata["q_conf"], 0.0, 1.0))).astype(np.float32)
             if use_joint_channel else np.zeros(len(qdata["q_aa"]), dtype=np.float32)
         )
         q_alpha_zero = np.zeros_like(q_alpha_joint)
@@ -1758,7 +1808,7 @@ def search(
                                 "q_nt_lens": qdata["q_nt_lens"], "s_lens": qdata["s_lens"],
                                 "s_offsets": qdata["s_offsets"], "q_aa": qdata["q_aa"],
                                 "q_3di": qdata["q_3di"],
-                                "q_alpha_pref": q_alpha_pref,
+                                "q_alpha_joint": q_alpha_joint, "q_alpha_pref": q_alpha_pref,
                                 "q_bias": q_bias, "win_q_idx": qdata["win_q_idx"],
                                 "win_q_off": qdata["win_q_off"], "win_q_len": qdata["win_q_len"],
                             }
@@ -1784,7 +1834,7 @@ def search(
                                         "win_q_len": zf["win_q_len"],
                                         "win_pooled": zf["win_pooled"] if "win_pooled" in zf.files else np.empty((0, 3, 1), dtype=np.float32),
                                     }
-                                    q_alpha_joint = np.full(len(qdata["q_aa"]), CALIBRATED_W_3DI_MAX, dtype=np.float32) if use_joint_channel else np.zeros(len(qdata["q_aa"]), dtype=np.float32)
+                                    q_alpha_joint = zf["q_alpha_joint"]
                                     q_alpha_pref = zf["q_alpha_pref"] if "q_alpha_pref" in zf.files else q_alpha_joint
                                     q_bias = zf["q_bias"]
                                 q_alpha_zero = np.zeros_like(q_alpha_joint)
@@ -1844,7 +1894,7 @@ def calibrate_alp(
     target_index: str | Path | ParallaxIndex | None = None,
     model_dir: str | Path | None = None,
     device: str = "auto",
-    n_targets_sample: int = 100,
+    n_targets_sample: int = 500,
     seed: int = 4242,
     genetic_code: int = 1,
     save_to_model_dir: bool = False,
@@ -1893,18 +1943,38 @@ def calibrate_alp(
     if use_gpu:
         torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
 
+    # Derive encoder structural weight w_3di strictly from unlabeled calibration sequences via
+    # Karlin-Altschul relative entropy: w_3di = H_3di(encoder) / (H_3di(encoder) + H_BLOSUM62_KL).
+    _w_sub = [protein_to_aa_idx(recs[vi][1][:512]) for vi in perm[: min(500, len(perm))]]
+    _ws3, _, _wcf, _, _, _wprof = models.runner.encode_aa_list(_w_sub, need_pssm=False, need_pooled=False, need_3di_prof=True)
+    derived_c_cal = round(float(np.concatenate(_wcf).mean()), 4)
+    _ws3_f = np.concatenate(_ws3)
+    _wprof_f = np.concatenate(_wprof, axis=0).astype(np.float64) * (1.0 / PROF_3DI_SCALE)
+    _wc3 = np.bincount(_ws3_f, minlength=20)[:20].astype(np.float64)
+    _wbg3 = _wc3 / max(1.0, float(_wc3.sum()))
+    _lo, _hi = 0.05, 5.0
+    for _ in range(40):
+        _mid = 0.5 * (_lo + _hi)
+        if float((np.exp(np.minimum(25.0, _mid * _wprof_f)) @ _wbg3).mean()) > 1.0:
+            _hi = _mid
+        else:
+            _lo = _mid
+    _lam_3di_ka = 0.5 * (_lo + _hi)
+    _H_3di_ka = max(0.0, float(_lam_3di_ka * (_wprof_f[np.arange(len(_ws3_f)), _ws3_f] - (_wprof_f @ _wbg3)).mean()))
+    derived_w_3di = round(float(_H_3di_ka / max(1e-9, _H_3di_ka + BLOSUM62_KL_NATS)), 4)
+
     def _encode_q_batch(q_recs: list[tuple[str, str]], is_prot: bool) -> dict:
         Nq = len(q_recs)
         if not is_prot:
             qd = _encode_queries(q_recs, models, genetic_code=genetic_code, need_3di_prof=True, need_pooled=False)
-            qa_j = np.full(len(qd["q_aa"]), CALIBRATED_W_3DI_MAX, dtype=np.float32)
+            qa_j = ((derived_w_3di / max(0.1, derived_c_cal)) * np.sqrt(np.clip(qd["q_conf"], 0.0, 1.0))).astype(np.float32)
             qb = compute_3di_comp_bias_cpu(qd["s_offsets"], qd["q_aa"], qd["q_3di"], MAT3DI_NATS, 20, 0.95, 3)
             out = {
                 "Nq": Nq, "ns": 2, "q_step": 3,
                 "s_offsets": qd["s_offsets"], "s_lens": qd["s_lens"],
                 "q_lens": qd["q_nt_lens"].astype(np.float64),
                 "q_aa": qd["q_aa"], "q_3di": qd["q_3di"],
-                "q_alpha": qa_j, "q_alpha_pref": (CALIBRATED_W_3DI_MAX * np.sqrt(np.clip(qd["q_conf"], 0.0, 1.0))).astype(np.float32), "q_bias": qb, "q_3di_prof": qd.get("q_3di_prof"),
+                "q_alpha": qa_j, "q_alpha_pref": (derived_w_3di * np.sqrt(np.clip(qd["q_conf"], 0.0, 1.0))).astype(np.float32), "q_bias": qb, "q_3di_prof": qd.get("q_3di_prof"),
                 "win_q_idx": qd["win_q_idx"], "win_q_off": qd["win_q_off"], "win_q_len": qd["win_q_len"],
             }
         else:
@@ -1915,14 +1985,14 @@ def calibrate_alp(
             s3_t1, _, cf_l, _, _, prof_l = models.runner.encode_aa_list(aa_l, need_pssm=False, need_pooled=False, need_3di_prof=True)
             q_3di = np.concatenate(s3_t1)
             q_prof = np.ascontiguousarray(np.concatenate(prof_l, axis=0), dtype=np.int8) if prof_l else None
-            qa_j = np.full(len(q_aa), CALIBRATED_W_3DI_MAX, dtype=np.float32)
+            qa_j = ((derived_w_3di / max(0.1, derived_c_cal)) * np.sqrt(np.clip(np.concatenate(cf_l), 0.0, 1.0))).astype(np.float32)
             qb = compute_3di_comp_bias_cpu(s_off, q_aa, q_3di, MAT3DI_NATS, 20, 0.95, 1)
             out = {
                 "Nq": Nq, "ns": 1, "q_step": 1,
                 "s_offsets": s_off, "s_lens": s_lens,
                 "q_lens": s_lens.astype(np.float64),
                 "q_aa": q_aa, "q_3di": q_3di,
-                "q_alpha": qa_j, "q_alpha_pref": (CALIBRATED_W_3DI_MAX * np.sqrt(np.clip(np.concatenate(cf_l), 0.0, 1.0))).astype(np.float32), "q_bias": qb, "q_3di_prof": q_prof,
+                "q_alpha": qa_j, "q_alpha_pref": (derived_w_3di * np.sqrt(np.clip(np.concatenate(cf_l), 0.0, 1.0))).astype(np.float32), "q_bias": qb, "q_3di_prof": q_prof,
                 "win_q_idx": np.arange(Nq, dtype=np.int32),
                 "win_q_off": np.zeros(Nq, dtype=np.int32),
                 "win_q_len": s_lens.copy(),
@@ -2080,10 +2150,11 @@ def calibrate_alp(
                     spq, spt, spo, spl, qb_d["s_offsets"], qb_d["q_aa"], qb_d["q_3di"],
                     qb_d["q_alpha"], qb_d["q_bias"], ha_d["t_offsets"], ha_d["t_aa"],
                     ha_d["t_3di"], ha_d["t_bias"], BLOSUM62_NATS, MAT3DI_NATS, aa_bg_f64, bg3_use, is_prot,
+                    q_3di_prof_flat=qb_d.get("q_3di_prof"), t_rvq_flat=ha_d["t_rvq"], rvq_cb=models.rvq_cb, w_3di=derived_w_3di,
                 )
-                eff_r = np.minimum(inv_sq, np.minimum(syr, sy3))
+                eff_r = sy3 * inv_sq
             else:
-                eff_r = np.minimum(inv_sq, syr)
+                eff_r = syr * inv_sq
             sre, srj = _reflected_rev(qb_d, ha_d, t_gpu_d, spq, spt, spo, spl, is_prot)
             srev = srj if is_joint else sre
             stl = (ha_d["t_offsets"][spt + 1] - ha_d["t_offsets"][spt]).astype(np.int32)
@@ -2100,7 +2171,7 @@ def calibrate_alp(
         owned_idx = not isinstance(target_index, ParallaxIndex)
         idx_cal = target_index if not owned_idx else ParallaxIndex(target_index)
         blk_evo = idx_cal.blocks[0]
-        ha_evo = blk_evo.get_host_arrays()
+        ha_evo = blk_evo._target_views()
         n_t_evo = int(blk_evo.n_targets)
         aa_evo = int(blk_evo.total_aa)
         bg3_cal = idx_cal.bg3.astype(np.float64)
@@ -2125,7 +2196,7 @@ def calibrate_alp(
         csr_evo = None; csr_gpu_evo = None
         evo_q_pool = perm[n_split_e:]
 
-    h_jnt = _compute_analytical_joint_entropy(CALIBRATED_W_3DI_MAX, bg3=bg3_cal)
+    h_jnt = _compute_analytical_joint_entropy(derived_w_3di, bg3=bg3_cal)
 
     # Reversed multi-length DNA queries & full reversed protein queries for evolutionary channel
     dna_rev: list[tuple[str, str]] = []
@@ -2183,7 +2254,7 @@ def calibrate_alp(
         if owned_idx and blk_evo is not None:
             blk_evo.release_transient()
 
-    res = {"scoring_version": SCORING_VERSION, "evo": evo_x, "joint": jnt_x, "evo_blastp": evo_p, "joint_blastp": jnt_p}
+    res = {"scoring_version": SCORING_VERSION, "w_3di_max": derived_w_3di, "c_cal": derived_c_cal, "m_eff_blastx": 2.0, "m_eff_blastp": 2.0, "evo": evo_x, "joint": jnt_x, "evo_blastp": evo_p, "joint_blastp": jnt_p}
     if save_to_model_dir:
         payload = json.dumps(res, indent=2)
         (models.model_dir / "alp_dual.json").write_text(payload)

@@ -66,13 +66,13 @@ def _blastp_chunk_against_block(
     win_q_off = np.zeros(W, dtype=np.int32)
     win_q_len = q_aa_lens[win_q_idx].astype(np.int32)
     dev = models.device
-    ha = blk.get_host_arrays()
+    ha = blk._target_views()
     t_gpu = blk.get_gpu_dp(dev) if use_gpu else None
     use_gpu_blk = use_gpu and (t_gpu is not None) and (q_gpu is not None)
 
     t1 = time.perf_counter()
-    csr = blk.get_transient_csr()
     csr_gpu = blk.get_gpu_csr(dev) if use_gpu_blk else None
+    csr = csr_gpu if csr_gpu is not None else blk.get_transient_csr()
     k_init = SPARSE_TOP_K
     k_cap = min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs))
 
@@ -115,7 +115,7 @@ def _blastp_chunk_against_block(
             vf = np.nonzero(valid_f)[0]
             q_sub = q_pooled[vf] - blk.t_emb_mean[None, :]
             q_sub /= np.maximum(1e-8, np.linalg.norm(q_sub, axis=1, keepdims=True))
-            top_idx = blk.dense_topk(q_sub, DENSE_TOP_K, device=dev)
+            top_idx = blk.dense_topk(q_sub, min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs // 2)), device=dev)
             k_eff = top_idx.shape[1]
             if k_eff > 0:
                 pair_q = np.concatenate([pair_q, np.repeat(vf.astype(np.int32), k_eff)])
@@ -163,7 +163,9 @@ def _blastp_chunk_against_block(
 
     q_tau = compute_tau_batch_cpu(s_offsets, q_aa_flat, True)
     cal_e, cal_j = models.cal_evo_blastp, models.cal_joint_blastp
-    bonf = 2.0 if use_joint_channel else 1.0
+    w3_cur = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+    m_eff_cur = float(getattr(models, "m_eff_blastp", 2.0)) if use_joint_channel else 1.0
+    bonf = max(1.0, min(2.0, m_eff_cur))
     if k_cap > k_init and W > 0:
         sat_w = np.nonzero(cand_t[:, k_init - 1] >= 0)[0]
         if len(sat_w) > 0:
@@ -205,10 +207,12 @@ def _blastp_chunk_against_block(
     tau_per_pair = q_tau[pair_q]
     inv_sq_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_pair))
     p_areas_e = compute_pair_areas_batch_numba(pair_q, pair_t, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, True)
-    ev_nm_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (cal_e.lam0 * inv_sq_tau) * sc_evo)
+    _LAM_E_UB = 2.41
+    _LAM_J_UB = 1.00
+    ev_nm_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (_LAM_E_UB * cal_e.lam0 * inv_sq_tau) * sc_evo)
     if use_joint_channel:
         p_areas_j = compute_pair_areas_batch_numba(pair_q, pair_t, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, True)
-        ev_nm_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (cal_j.lam0 * inv_sq_tau) * sc_jnt)
+        ev_nm_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (_LAM_J_UB * cal_j.lam0 * inv_sq_tau) * sc_jnt)
         ev_nm = np.minimum(ev_nm_e, ev_nm_j)
     else:
         p_areas_j = p_areas_e
@@ -237,13 +241,14 @@ def _blastp_chunk_against_block(
                     s_pq[j_need], s_pt[j_need], s_po[j_need], s_pl[j_need], s_offsets, q_aa_flat, q_3di_flat,
                     q_alpha_joint, q_bias, ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
                     BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), idx.bg3, True,
+                    q_3di_prof_flat=q_3di_prof, t_rvq_flat=ha["t_rvq"], rvq_cb=models.rvq_cb, w_3di=w3_cur,
                 )
         else:
             lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
         s_inv = inv_sq_tau[nom_idx]
-        ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * np.minimum(s_inv, lam_ya_ratio.astype(np.float64)) * sc_evo[nom_idx].astype(np.float64))
+        ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * s_inv * lam_ya_ratio.astype(np.float64) * sc_evo[nom_idx].astype(np.float64))
         if use_joint_channel:
-            ev_l2_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * np.minimum(s_inv, np.minimum(lam_ya_ratio, lam_3d_ratio).astype(np.float64)) * sc_jnt[nom_idx].astype(np.float64))
+            ev_l2_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * s_inv * lam_3d_ratio.astype(np.float64) * sc_jnt[nom_idx].astype(np.float64))
             l2_keep = np.nonzero(np.minimum(ev_l2_e, ev_l2_j) <= evalue)[0]
         else:
             l2_keep = np.nonzero(ev_l2_e <= evalue)[0]
@@ -269,7 +274,7 @@ def _blastp_chunk_against_block(
         lam_ya_ratio, lam_3d_ratio, p_areas_e, p_areas_j,
         cal_e.lam0, cal_e.K0, cal_e.h_entropy, cal_e.lam_rev, cal_e.K_rev,
         cal_j.lam0, cal_j.K0, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev,
-        use_joint_channel, True,
+        use_joint_channel, True, bonf,
     )
 
     pass_i = np.nonzero(ev_arr <= evalue)[0]
@@ -398,13 +403,15 @@ def blastp(
             q_aa_flat = np.concatenate(aa_list) if Nq else np.empty(0, dtype=np.uint8)
             q_3di_flat = np.concatenate(s3_t1) if Nq else np.empty(0, dtype=np.uint8)
             q_3di_prof = np.ascontiguousarray(np.concatenate(prof_l, axis=0), dtype=np.int8) if (prof_l is not None and len(q_aa_flat) > 0) else None
+            q_conf_flat = np.concatenate(cf_l) if (use_joint_channel and Nq and len(q_aa_flat) > 0) else np.zeros(len(q_aa_flat), dtype=np.float32)
+            _w3_bp = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+            _cc_bp = max(0.1, float(getattr(models, "c_cal", 0.6826)))
             q_alpha_joint = (
-                np.full(len(q_aa_flat), CALIBRATED_W_3DI_MAX, dtype=np.float32)
+                (((_w3_bp / _cc_bp) * np.sqrt(np.clip(q_conf_flat, 0.0, 1.0))).astype(np.float32) if getattr(idx, "t_conf_packed", False) else np.full(len(q_aa_flat), _w3_bp, dtype=np.float32))
                 if use_joint_channel else np.zeros(len(q_aa_flat), dtype=np.float32)
             )
-            q_conf_flat = np.concatenate(cf_l) if (use_joint_channel and Nq and len(q_aa_flat) > 0) else np.zeros(len(q_aa_flat), dtype=np.float32)
             q_alpha_pref = (
-                (CALIBRATED_W_3DI_MAX * np.sqrt(np.clip(q_conf_flat, 0.0, 1.0))).astype(np.float32)
+                (_w3_bp * np.sqrt(np.clip(q_conf_flat, 0.0, 1.0))).astype(np.float32)
                 if use_joint_channel else np.zeros(len(q_aa_flat), dtype=np.float32)
             )
             q_alpha_zero = np.zeros_like(q_alpha_joint)

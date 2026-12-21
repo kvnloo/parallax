@@ -185,3 +185,6 @@ def protein_to_aa_idx(seq: str) -> np.ndarray:
             if idx is not None:
                 out[i] = idx
     return out
+
+# Exact Henikoff & Henikoff (1992) ungapped BLOSUM62 relative entropy (0.6979 bits in nats)
+BLOSUM62_KL_NATS = 0.48374

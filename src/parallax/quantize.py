@@ -54,10 +54,21 @@ def encode_rvq_4x16(residuals: np.ndarray, codebooks: np.ndarray, device: str = 
 
 
 # -----------------------------------------------------------------------------
-# PQ-60 Dense Embedding Product Quantizer (480-d -> 60 x uint8 = 60 B/target, 16x smaller than fp16!)
-# -----------------------------------------------------------------------------
+# Dense Embedding Product Quantizer (M=60 for 480-d backward compat, M=64 for 640/1024/1280-d)
 PQ_M = 60
 PQ_K = 256
+
+
+def pq_m_for_dim(D: int) -> int:
+    """Return PQ subspace count M dividing D cleanly (60 for 480-d, 64 for 640/1024/1280-d)."""
+    if D % 60 == 0:
+        return 60
+    if D % 64 == 0:
+        return 64
+    for m in range(64, 0, -1):
+        if D % m == 0:
+            return m
+    return 1
 
 
 @torch.no_grad()
@@ -68,67 +79,123 @@ def fit_pq60(
     device: str = "cuda",
     canon_order: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fit M-subspace Product Quantizer centroids deterministically (zero RNG, order- & seed-invariant)."""
-    del seed
+    """Fit M-subspace Product Quantizer centroids deterministically (zero RNG, order- & seed-invariant).
+
+    Rows are ordered canonically (by caller-provided sequence order `canon_order` or deterministic
+    float64-stable projection fallback), subsampled and initialized by uniform stride, and updated
+    via deterministic CPU float64 sums (eliminating CUDA atomic `index_add_` non-determinism).
+    """
+    del seed  # Fully deterministic: invariant to seed choice
     N, D = emb_c.shape
-    if D % PQ_M != 0:
-        raise ValueError(f"Embedding dim {D} not divisible by PQ_M={PQ_M}")
-    ds = D // PQ_M
+    M = pq_m_for_dim(D)
+    ds = D // M
     if N == 0:
-        return np.zeros((PQ_M, PQ_K, ds), dtype=np.float32)
+        return np.zeros((M, PQ_K, ds), dtype=np.float32)
     if canon_order is not None and len(canon_order) == N:
-        order = np.asarray(canon_order, dtype=np.int64)
+        emb_ord = np.ascontiguousarray(emb_c[canon_order], dtype=np.float32)
     else:
-        order = np.array(sorted(range(N), key=lambda i: emb_c[i].tobytes()), dtype=np.int64)
-    emb_ord = emb_c[order]
+        # Deterministic content fallback when called standalone without sequence keys
+        proj = emb_c.astype(np.float64, copy=False) @ np.linspace(1.0, 2.0, D, dtype=np.float64)
+        ord_idx = np.argsort(proj, kind="mergesort")
+        emb_ord = np.ascontiguousarray(emb_c[ord_idx], dtype=np.float32)
+    if N <= PQ_K:
+        cb = np.zeros((M, PQ_K, ds), dtype=np.float32)
+        sub = emb_ord.reshape(N, M, ds).transpose(1, 0, 2)
+        cb[:, :N, :] = sub
+        return cb
     n_fit = min(N, 120_000)
-    if N > n_fit:
-        sub_idx = np.linspace(0, N - 1, n_fit, dtype=np.int64)
-        X_np = np.ascontiguousarray(emb_ord[sub_idx].reshape(n_fit, PQ_M, ds), dtype=np.float32)
-    else:
-        X_np = np.ascontiguousarray(emb_ord.reshape(N, PQ_M, ds), dtype=np.float32)
-    Nf = X_np.shape[0]
-    dev = torch.device(device if (str(device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
-    X = torch.from_numpy(X_np).to(dev)
-    init_idx = np.linspace(0, Nf - 1, PQ_K, dtype=np.int64) if Nf >= PQ_K else (np.arange(PQ_K, dtype=np.int64) % Nf)
-    C_np = np.ascontiguousarray(X_np[init_idx].transpose(1, 0, 2), dtype=np.float32)
-    X_cpu64 = X_np.astype(np.float64)
+    idx_sub = np.linspace(0, N - 1, n_fit, dtype=np.int64) if N > n_fit else np.arange(N, dtype=np.int64)
+    use_gpu = device.startswith("cuda") and torch.cuda.is_available()
+    dev = torch.device(device if use_gpu else "cpu")
+    x_cpu = np.ascontiguousarray(emb_ord[idx_sub], dtype=np.float32).reshape(n_fit, M, ds)
+    x_m_cpu = np.ascontiguousarray(x_cpu.transpose(1, 0, 2), dtype=np.float32)  # (M, n_fit, ds)
+    init_idx = np.linspace(0, n_fit - 1, PQ_K, dtype=np.int64)
+    c_cpu = np.ascontiguousarray(x_m_cpu[:, init_idx, :], dtype=np.float32)  # (M, PQ_K, ds)
+
+    x_m_dev = torch.from_numpy(x_m_cpu).to(dev)
+    c_dev = torch.from_numpy(c_cpu).to(dev)
     for _ in range(n_iters):
-        C_t = torch.from_numpy(C_np).to(dev)
-        C_sq = (C_t * C_t).sum(dim=-1)
-        assigns = np.empty((Nf, PQ_M), dtype=np.int32)
-        for s in range(0, Nf, 8192):
-            e = min(Nf, s + 8192)
-            xb = X[s:e]
-            dots = torch.einsum("nmd,mkd->nmk", xb, C_t)
-            assigns[s:e] = (C_sq.unsqueeze(0) - 2.0 * dots).argmin(dim=-1).cpu().numpy().astype(np.int32)
-        for m in range(PQ_M):
-            am = assigns[:, m]
-            cnt = np.bincount(am, minlength=PQ_K)
-            sums = np.zeros((PQ_K, ds), dtype=np.float64)
-            np.add.at(sums, am, X_cpu64[:, m, :])
-            nz = cnt > 0
-            C_np[m, nz] = (sums[nz] / cnt[nz, None]).astype(np.float32)
-    return C_np
+        for m0 in range(0, M, 12):
+            m1 = min(M, m0 + 12)
+            xm = x_m_dev[m0:m1]
+            cm = c_dev[m0:m1]
+            x2 = (xm * xm).sum(dim=-1, keepdim=True)
+            c2 = (cm * cm).sum(dim=-1).unsqueeze(1)
+            dist = x2 + c2 - 2.0 * torch.bmm(xm, cm.transpose(1, 2))
+            assign_np = dist.argmin(dim=-1).cpu().numpy()  # exact argmin
+            # Deterministic float64 cluster accumulation on CPU (zero CUDA atomic nondeterminism!)
+            for mi in range(m1 - m0):
+                a_i = assign_np[mi]
+                cnt = np.bincount(a_i, minlength=PQ_K).astype(np.float64)
+                x_sub = x_m_cpu[m0 + mi].astype(np.float64)
+                s_v = np.zeros((PQ_K, ds), dtype=np.float64)
+                np.add.at(s_v, a_i, x_sub)
+                nz = cnt > 0
+                c_cpu[m0 + mi, nz] = (s_v[nz] / cnt[nz, None]).astype(np.float32)
+            c_dev[m0:m1].copy_(torch.from_numpy(c_cpu[m0:m1]).to(dev))
+    return c_cpu.astype(np.float32)
 
 @torch.no_grad()
 def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", batch: int = 32_768) -> np.ndarray:
-    """Encode (N, D) centered float32 embeddings into (N, 60) uint8 PQ codes (60 B/target)."""
+    """Encode centered L2-normalized (N, D) float32 embeddings into (N, M) uint8 PQ codes."""
     N, D = emb_c.shape
-    ds = D // PQ_M
+    M = int(centroids.shape[0])
+    ds = D // M
     if N == 0:
-        return np.empty((0, PQ_M), dtype=np.uint8)
-    dev = torch.device(device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu")
-    c = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)  # (M, K, ds)
-    c_n2 = (c * c).sum(dim=2).unsqueeze(1)  # (M, 1, K)
-    out = np.empty((N, PQ_M), dtype=np.uint8)
+        return np.empty((0, M), dtype=np.uint8)
+    use_gpu = device.startswith("cuda") and torch.cuda.is_available()
+    dev = torch.device(device if use_gpu else "cpu")
+    c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)
+    c2 = (c_t * c_t).sum(dim=-1).unsqueeze(1)
+    out = np.empty((N, M), dtype=np.uint8)
     for s in range(0, N, batch):
         e = min(N, s + batch)
-        xb = torch.from_numpy(np.ascontiguousarray(emb_c[s:e], dtype=np.float32)).to(dev).reshape(e - s, PQ_M, ds)
-        xb_m = xb.permute(1, 0, 2).contiguous()  # (M, B, ds)
-        d_sub = c_n2 - 2.0 * torch.bmm(xb_m, c.transpose(1, 2))  # (M, B, K)
-        out[s:e] = d_sub.argmin(dim=2).transpose(0, 1).to(torch.uint8).cpu().numpy()
+        xb = torch.from_numpy(np.ascontiguousarray(emb_c[s:e], dtype=np.float32)).to(dev).reshape(e - s, M, ds)
+        xm = xb.permute(1, 0, 2).contiguous()
+        dist = c2 - 2.0 * torch.bmm(xm, c_t.transpose(1, 2))
+        out[s:e] = dist.argmin(dim=-1).transpose(0, 1).to(torch.uint8).cpu().numpy()
     return out
+
+
+import ctypes as _ctypes
+_PQ_CUDA_FN = None
+try:
+    from .dp import _CUDA_LIB as _PQ_CUDA_LIB
+    if _PQ_CUDA_LIB is not None and hasattr(_PQ_CUDA_LIB, "parallax_cuda_pq_lut"):
+        _PQ_CUDA_LIB.parallax_cuda_pq_lut.argtypes = [_ctypes.c_int] * 4 + [_ctypes.c_void_p] * 4
+        _PQ_CUDA_LIB.parallax_cuda_pq_lut.restype = _ctypes.c_int
+        _PQ_CUDA_FN = _PQ_CUDA_LIB.parallax_cuda_pq_lut
+except Exception:
+    _PQ_CUDA_FN = None
+
+
+def _pq_accumulate(lut: torch.Tensor, codes_u8_bt_m: torch.Tensor, group: int) -> torch.Tensor:
+    """Sum PQ LUT scores: coalesced CUDA kernel on GPU, stock flat gather on CPU."""
+    bt, n_sub = codes_u8_bt_m.shape
+    nq = lut.shape[0]
+    if lut.is_cuda and lut.dtype == torch.float32 and _PQ_CUDA_FN is not None and group in (15, 16) and PQ_K == 256:
+        codes_t = codes_u8_bt_m.T.contiguous()
+        dev = lut.device
+        with torch.cuda.device(dev):
+            scores = torch.empty((nq, bt), dtype=torch.float32, device=dev)
+            stream = torch.cuda.current_stream(dev).cuda_stream
+            for start in range(0, nq, 65535):
+                rc = _PQ_CUDA_FN(
+                    min(65535, nq - start), bt, n_sub, group,
+                    codes_t.data_ptr(), lut[start:].data_ptr(), scores[start:].data_ptr(), stream,
+                )
+                if rc:
+                    raise RuntimeError(f"CUDA product-code accumulation failed with error {rc}")
+        return scores
+    # Stock flat gather fallback (fastest on CPU & non-divisible M)
+    m_off = (torch.arange(n_sub, device=lut.device, dtype=torch.int64) * PQ_K).unsqueeze(0)
+    t_idx_flat = codes_u8_bt_m.to(torch.int64) + m_off
+    scores = torch.zeros((nq, bt), dtype=torch.float32, device=lut.device)
+    for m0 in range(0, n_sub, group):
+        m1 = min(n_sub, m0 + group)
+        idx_sl = t_idx_flat[:, m0:m1].reshape(-1)
+        scores += lut[:, idx_sl].reshape(nq, bt, m1 - m0).sum(dim=2)
+    return scores
 
 
 @torch.no_grad()
@@ -139,66 +206,51 @@ def pq60_topk_cosine(
     top_k: int,
     device: str = "cuda",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Memory-bounded asymmetric PQ-60 inner-product top-K retrieval across (Q, D) queries and (N, 60) targets.
-
-    Uses VRAM/RAM-bounded chunking over BOTH queries and targets so even 65M+ targets never OOM.
-    Returns (top_idx[Q, K] int32, top_sim[Q, K] float32).
-    """
+    """Memory-bounded asymmetric PQ top-K cosine retrieval (supports any M dividing D)."""
     Q, D = q_emb.shape
     N = t_codes_u8.shape[0]
     K = min(int(top_k), N)
     if Q == 0 or K <= 0:
         return np.empty((Q, 0), dtype=np.int32), np.empty((Q, 0), dtype=np.float32)
-
-    ds = D // PQ_M
+    M = int(centroids.shape[0])
+    ds = D // M
     use_gpu = device.startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device if use_gpu else "cpu")
-    c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)  # (M, 256, ds)
+    c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)
 
-    # Dynamically cap (q_chunk * t_chunk * 4 B) <= 128 MB on GPU or 64 MB on CPU (ZERO W5 OOM!)
     t_chunk = min(N, 262_144 if use_gpu else 65_536)
     q_chunk = max(1, min(Q, (32_000_000 if use_gpu else 16_000_000) // max(1, t_chunk)))
-
     out_idx = np.empty((Q, K), dtype=np.int32)
-    out_val = np.empty((Q, K), dtype=np.float32)
+    out_sc = np.empty((Q, K), dtype=np.float32)
+    m_off = (torch.arange(M, device=dev, dtype=torch.int64) * PQ_K).unsqueeze(0)
 
     for qs in range(0, Q, q_chunk):
         qe = min(Q, qs + q_chunk)
         bq = qe - qs
-        qb = torch.from_numpy(np.ascontiguousarray(q_emb[qs:qe], dtype=np.float32)).to(dev).reshape(bq, PQ_M, ds)
-        # Precompute asymmetric LUT: lut[q, m, k] = dot(qb[q, m], c[m, k]) -> shape (bq, M, 256)
+        qb = torch.from_numpy(np.ascontiguousarray(q_emb[qs:qe], dtype=np.float32)).to(dev).reshape(bq, M, ds)
         lut = torch.einsum("qmd,mkd->qmk", qb, c_t).contiguous()
-        # Flatten (m, k) -> 0..M*256-1 so gather is one coalesced index op!
-        lut_flat = lut.reshape(bq, PQ_M * PQ_K)  # (bq, 15360)
-        m_off = (torch.arange(PQ_M, device=dev, dtype=torch.int64) * PQ_K).unsqueeze(0)  # (1, M)
+        lut_flat = lut.reshape(bq, M * PQ_K)
 
         best_val = None
         best_idx = None
         for ts in range(0, N, t_chunk):
             te = min(N, ts + t_chunk)
             bt = te - ts
-            # Codes chunk -> (bt, M) int64 indices into lut_flat
             tc = torch.from_numpy(np.array(t_codes_u8[ts:te], dtype=np.uint8, copy=True)).to(dev, non_blocking=True)
-            t_idx_flat = tc.to(torch.int64) + m_off  # (bt, M)
-            # Compute scores[bq, bt] by summing across M in groups of 15 to bound intermediate tensor bounded chunk memory (~1.9 GB max intermediate gather on GPU)
-            scores = torch.zeros((bq, bt), dtype=torch.float32, device=dev)
-            for m0 in range(0, PQ_M, 15):
-                m1 = min(PQ_M, m0 + 15)
-                idx_sl = t_idx_flat[:, m0:m1].reshape(-1)  # (bt*mc,)
-                scores += lut_flat[:, idx_sl].reshape(bq, bt, m1 - m0).sum(dim=2)
+            scores = _pq_accumulate(lut_flat, tc, 16 if (M % 16 == 0) else 15)
             k_loc = min(K, bt)
-            lv, li = torch.topk(scores, k=k_loc, dim=1)
-            li = li + ts
+            tv, ti = torch.topk(scores, k=k_loc, dim=1)
+            ti = ti + ts
             if best_val is None:
-                best_val, best_idx = lv, li
+                best_val, best_idx = tv, ti
             else:
-                mv = torch.cat([best_val, lv], dim=1)
-                mi = torch.cat([best_idx, li], dim=1)
-                best_val, sel = torch.topk(mv, k=K, dim=1)
-                best_idx = torch.gather(mi, 1, sel)
-        out_val[qs:qe] = best_val.cpu().numpy()
+                mv = torch.cat([best_val, tv], dim=1)
+                mi = torch.cat([best_idx, ti], dim=1)
+                best_val, pos = torch.topk(mv, k=K, dim=1)
+                best_idx = torch.gather(mi, 1, pos)
         out_idx[qs:qe] = best_idx.cpu().numpy().astype(np.int32)
-    return out_idx, out_val
+        out_sc[qs:qe] = best_val.cpu().numpy().astype(np.float32)
+    return out_idx, out_sc
 
 
 @torch.no_grad()
@@ -210,19 +262,14 @@ def pq60_topk_windows_cosine(
     top_k: int,
     device: str = "cuda",
 ) -> np.ndarray:
-    """Memory-bounded asymmetric PQ-60 top-K per DNA window, taking max over 3 reading frames first!
-
-    win_emb_c: (W, 3, D) centered & L2-normalized float32 embeddings.
-    win_valid: (W, 3) bool mask of non-empty frames.
-    Returns top_idx of shape (W, K) int32.
-    """
+    """Memory-bounded asymmetric PQ top-K per DNA window, taking max over 3 reading frames."""
     W, _, D = win_emb_c.shape
     N = t_codes_u8.shape[0]
     K = min(int(top_k), N)
     if W == 0 or K <= 0:
         return np.empty((W, 0), dtype=np.int32)
-
-    ds = D // PQ_M
+    M = int(centroids.shape[0])
+    ds = D // M
     use_gpu = device.startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device if use_gpu else "cpu")
     c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)
@@ -230,35 +277,32 @@ def pq60_topk_windows_cosine(
     t_chunk = min(N, 262_144 if use_gpu else 65_536)
     w_chunk = max(1, min(W, (10_000_000 if use_gpu else 4_000_000) // max(1, t_chunk)))
     out_idx = np.empty((W, K), dtype=np.int32)
-    m_off = (torch.arange(PQ_M, device=dev, dtype=torch.int64) * PQ_K).unsqueeze(0)
+    m_off = (torch.arange(M, device=dev, dtype=torch.int64) * PQ_K).unsqueeze(0)
 
     for ws in range(0, W, w_chunk):
         we = min(W, ws + w_chunk)
         cw = we - ws
-        qb = torch.from_numpy(np.ascontiguousarray(win_emb_c[ws:we].reshape(cw * 3, PQ_M, ds), dtype=np.float32)).to(dev)
-        lut_flat = torch.einsum("qmd,mkd->qmk", qb, c_t).contiguous().reshape(cw * 3, PQ_M * PQ_K)
+        qb = torch.from_numpy(np.ascontiguousarray(win_emb_c[ws:we].reshape(cw * 3, M, ds), dtype=np.float32)).to(dev)
+        lut_flat = torch.einsum("qmd,mkd->qmk", qb, c_t).contiguous().reshape(cw * 3, M * PQ_K)
         vm = torch.from_numpy(np.ascontiguousarray(win_valid[ws:we], dtype=bool)).to(dev).unsqueeze(-1)
 
-        best_val = None; best_idx = None
+        best_val = None
+        best_idx = None
         for ts in range(0, N, t_chunk):
-            te = min(N, ts + t_chunk); bt = te - ts
+            te = min(N, ts + t_chunk)
+            bt = te - ts
             tc = torch.from_numpy(np.array(t_codes_u8[ts:te], dtype=np.uint8, copy=True)).to(dev, non_blocking=True)
-            t_idx_flat = tc.to(torch.int64) + m_off
-            scores = torch.zeros((cw * 3, bt), dtype=torch.float32, device=dev)
-            for m0 in range(0, PQ_M, 15):
-                m1 = min(PQ_M, m0 + 15)
-                idx_sl = t_idx_flat[:, m0:m1].reshape(-1)
-                scores += lut_flat[:, idx_sl].reshape(cw * 3, bt, m1 - m0).sum(dim=2)
-            # Take max across the 3 reading frames inside each window BEFORE top-K!
+            scores = _pq_accumulate(lut_flat, tc, 16 if (M % 16 == 0) else 15)
             w_sc = scores.view(cw, 3, bt).masked_fill(~vm, -1e4).max(dim=1).values
-            kl = min(K, bt)
-            lv, li = torch.topk(w_sc, k=kl, dim=1)
-            li = li + ts
+            k_loc = min(K, bt)
+            tv, ti = torch.topk(w_sc, k=k_loc, dim=1)
+            ti = ti + ts
             if best_val is None:
-                best_val, best_idx = lv, li
+                best_val, best_idx = tv, ti
             else:
-                mv = torch.cat([best_val, lv], dim=1); mi = torch.cat([best_idx, li], dim=1)
-                best_val, sel = torch.topk(mv, k=K, dim=1)
-                best_idx = torch.gather(mi, 1, sel)
+                mv = torch.cat([best_val, tv], dim=1)
+                mi = torch.cat([best_idx, ti], dim=1)
+                best_val, pos = torch.topk(mv, k=K, dim=1)
+                best_idx = torch.gather(mi, 1, pos)
         out_idx[ws:we] = best_idx.cpu().numpy().astype(np.int32)
     return out_idx
