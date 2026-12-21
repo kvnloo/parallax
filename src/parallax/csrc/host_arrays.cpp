@@ -233,12 +233,27 @@ static inline double quad_log_mgf_root(double x0, double y0, double x1, double y
 //    = Eb62[g, ta, a] * Er0[g, r0, a] * Er1[g, r1, a] * Er2[g, r2, a] * Er3[g, r3, a]
 //    with exact min(prod, exp(25.0)) clamp parity!
 // =============================================================================
+static double g_ha_rvq_conf[8] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+
+extern "C" void set_rvq_conf_lut_cpp(const float* lut8) {
+    if (!lut8) {
+        for (int i = 0; i < 8; ++i) g_ha_rvq_conf[i] = 1.0;
+        return;
+    }
+    for (int i = 0; i < 8; ++i) {
+        double v = (double)lut8[i];
+        if (!(v >= 0.0)) v = 0.0;
+        if (v > 1.0) v = 1.0;
+        g_ha_rvq_conf[i] = v;
+    }
+}
+
 extern "C" void evo_mgf_two_sided_cpp(
     i64 P, i64 UQ, i64 UT, int G,
     const i64* pair_q_inv, const i64* pair_t_inv,
     const i32* uq_idx, const i32* uq_off, const i32* uq_len,
     const i64* q_offsets, const u8* q_aa_flat,
-    const i64* uniq_t, const i64* t_offsets, const u8* t_aa_flat, const u16* t_rvq_flat, int has_rvq,
+    const i64* uniq_t, const i64* t_offsets, const u8* t_aa_flat, const u8* t_3di_flat, const u16* t_rvq_flat, int has_rvq,
     const float* rvq_cb, const double* b62, const double* aa_bg,
     const double* lam_grid, double lam_ref, double lam0, int is_protein,
     float* out
@@ -251,10 +266,10 @@ extern "C" void evo_mgf_two_sided_cpp(
     std::vector<double> Eb((size_t)G * 20 * 20, 0.0);
     std::vector<double> Er0, Er1, Er2, Er3;
     if (has_rvq) {
-        Er0.resize((size_t)G * 16 * 20);
-        Er1.resize((size_t)G * 16 * 20);
-        Er2.resize((size_t)G * 16 * 20);
-        Er3.resize((size_t)G * 16 * 20);
+        Er0.resize((size_t)8 * G * 16 * 20);
+        Er1.resize((size_t)8 * G * 16 * 20);
+        Er2.resize((size_t)8 * G * 16 * 20);
+        Er3.resize((size_t)8 * G * 16 * 20);
     }
     for (int g = 0; g < G; ++g) {
         const double lg = lam_grid[g];
@@ -270,12 +285,16 @@ extern "C" void evo_mgf_two_sided_cpp(
             bg_mgf[(size_t)g * 20 + a] = s;
         }
         if (has_rvq) {
-            for (int r = 0; r < 16; ++r) {
-                for (int a = 0; a < 20; ++a) {
-                    Er0[((size_t)g * 16 + r) * 20 + a] = std::exp(lg * (double)rvq_cb[(0 * 16 + r) * 20 + a]);
-                    Er1[((size_t)g * 16 + r) * 20 + a] = std::exp(lg * (double)rvq_cb[(1 * 16 + r) * 20 + a]);
-                    Er2[((size_t)g * 16 + r) * 20 + a] = std::exp(lg * (double)rvq_cb[(2 * 16 + r) * 20 + a]);
-                    Er3[((size_t)g * 16 + r) * 20 + a] = std::exp(lg * (double)rvq_cb[(3 * 16 + r) * 20 + a]);
+            for (int tc = 0; tc < 8; ++tc) {
+                const double lgt = lg * g_ha_rvq_conf[tc];
+                const size_t tbase = ((size_t)tc * G + g) * 16;
+                for (int r = 0; r < 16; ++r) {
+                    for (int a = 0; a < 20; ++a) {
+                        Er0[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(0 * 16 + r) * 20 + a]);
+                        Er1[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(1 * 16 + r) * 20 + a]);
+                        Er2[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(2 * 16 + r) * 20 + a]);
+                        Er3[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(3 * 16 + r) * 20 + a]);
+                    }
                 }
             }
         }
@@ -300,10 +319,11 @@ extern "C" void evo_mgf_two_sided_cpp(
                 for (int g = 0; g < G; ++g) {
                     double* acc = dst + (size_t)g * 20;
                     const double* eb = Eb.data() + ((size_t)g * 20 + ta) * 20;
-                    const double* e0 = Er0.data() + ((size_t)g * 16 + r0) * 20;
-                    const double* e1 = Er1.data() + ((size_t)g * 16 + r1) * 20;
-                    const double* e2 = Er2.data() + ((size_t)g * 16 + r2) * 20;
-                    const double* e3 = Er3.data() + ((size_t)g * 16 + r3) * 20;
+                    const size_t tc_s = (t_3di_flat ? (size_t)((t_3di_flat[j] >> 5) & 7u) : (size_t)0) * (size_t)G + (size_t)g;
+                    const double* e0 = Er0.data() + (tc_s * 16 + r0) * 20;
+                    const double* e1 = Er1.data() + (tc_s * 16 + r1) * 20;
+                    const double* e2 = Er2.data() + (tc_s * 16 + r2) * 20;
+                    const double* e3 = Er3.data() + (tc_s * 16 + r3) * 20;
                     for (int a = 0; a < 20; ++a) {
                         double prod = eb[a] * e0[a] * e1[a] * e2[a] * e3[a];
                         if (prod > EXP25) prod = EXP25;
@@ -433,10 +453,10 @@ extern "C" void joint_mgf_two_sided_cpp(
     std::vector<double> Eqprof((size_t)G * 256, 0.0);
     std::vector<double> Em3((size_t)G * 20 * 20, 0.0);
     if (has_rvq) {
-        Er0.resize((size_t)G * 16 * 20);
-        Er1.resize((size_t)G * 16 * 20);
-        Er2.resize((size_t)G * 16 * 20);
-        Er3.resize((size_t)G * 16 * 20);
+        Er0.resize((size_t)8 * G * 16 * 20);
+        Er1.resize((size_t)8 * G * 16 * 20);
+        Er2.resize((size_t)8 * G * 16 * 20);
+        Er3.resize((size_t)8 * G * 16 * 20);
     }
     for (int g = 0; g < G; ++g) {
         const double lga = om * lam_grid[g];
@@ -460,12 +480,16 @@ extern "C" void joint_mgf_two_sided_cpp(
             bg_3[(size_t)g * 20 + a] = s3;
         }
         if (has_rvq) {
-            for (int r = 0; r < 16; ++r) {
-                for (int a = 0; a < 20; ++a) {
-                    Er0[((size_t)g * 16 + r) * 20 + a] = std::exp(lga * (double)rvq_cb[(0 * 16 + r) * 20 + a]);
-                    Er1[((size_t)g * 16 + r) * 20 + a] = std::exp(lga * (double)rvq_cb[(1 * 16 + r) * 20 + a]);
-                    Er2[((size_t)g * 16 + r) * 20 + a] = std::exp(lga * (double)rvq_cb[(2 * 16 + r) * 20 + a]);
-                    Er3[((size_t)g * 16 + r) * 20 + a] = std::exp(lga * (double)rvq_cb[(3 * 16 + r) * 20 + a]);
+            for (int tc = 0; tc < 8; ++tc) {
+                const double lgt = lga * g_ha_rvq_conf[tc];
+                const size_t tbase = ((size_t)tc * G + g) * 16;
+                for (int r = 0; r < 16; ++r) {
+                    for (int a = 0; a < 20; ++a) {
+                        Er0[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(0 * 16 + r) * 20 + a]);
+                        Er1[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(1 * 16 + r) * 20 + a]);
+                        Er2[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(2 * 16 + r) * 20 + a]);
+                        Er3[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(3 * 16 + r) * 20 + a]);
+                    }
                 }
             }
         }
@@ -511,10 +535,11 @@ extern "C" void joint_mgf_two_sided_cpp(
                 for (int g = 0; g < G; ++g) {
                     double* acc = da + (size_t)g * 20;
                     const double* eb = Eb.data() + ((size_t)g * 20 + ta) * 20;
-                    const double* e0 = Er0.data() + ((size_t)g * 16 + r0) * 20;
-                    const double* e1 = Er1.data() + ((size_t)g * 16 + r1) * 20;
-                    const double* e2 = Er2.data() + ((size_t)g * 16 + r2) * 20;
-                    const double* e3 = Er3.data() + ((size_t)g * 16 + r3) * 20;
+                    const size_t tc_s = (t_3di_flat ? (size_t)((t_3di_flat[j] >> 5) & 7u) : (size_t)0) * (size_t)G + (size_t)g;
+                    const double* e0 = Er0.data() + (tc_s * 16 + r0) * 20;
+                    const double* e1 = Er1.data() + (tc_s * 16 + r1) * 20;
+                    const double* e2 = Er2.data() + (tc_s * 16 + r2) * 20;
+                    const double* e3 = Er3.data() + (tc_s * 16 + r3) * 20;
                     for (int a = 0; a < 20; ++a) {
                         double prod = eb[a] * e0[a] * e1[a] * e2[a] * e3[a];
                         if (prod > EXP25) prod = EXP25;
@@ -771,7 +796,7 @@ extern "C" void evo_mgf_prescreen_cpp(
     const i64* pair_q_inv, const i64* pair_t_inv, const double* lam_need,
     const i32* uq_idx, const i32* uq_off, const i32* uq_len,
     const i64* q_offsets, const u8* q_aa_flat,
-    const i64* uniq_t, const i64* t_offsets, const u8* t_aa_flat, const u16* t_rvq_flat, int has_rvq,
+    const i64* uniq_t, const i64* t_offsets, const u8* t_aa_flat, const u8* t_3di_flat, const u16* t_rvq_flat, int has_rvq,
     const float* rvq_cb, const double* b62, const double* aa_bg,
     const double* ck_lams, int is_protein,
     u8* survive_out
@@ -782,8 +807,8 @@ extern "C" void evo_mgf_prescreen_cpp(
     std::vector<double> Eb((size_t)n_ck * 20 * 20, 0.0);
     std::vector<double> Er0, Er1, Er2, Er3;
     if (has_rvq) {
-        Er0.resize((size_t)n_ck * 16 * 20); Er1.resize((size_t)n_ck * 16 * 20);
-        Er2.resize((size_t)n_ck * 16 * 20); Er3.resize((size_t)n_ck * 16 * 20);
+        Er0.resize((size_t)8 * n_ck * 16 * 20); Er1.resize((size_t)8 * n_ck * 16 * 20);
+        Er2.resize((size_t)8 * n_ck * 16 * 20); Er3.resize((size_t)8 * n_ck * 16 * 20);
     }
     for (int g = 0; g < n_ck; ++g) {
         const double lg = ck_lams[g];
@@ -799,12 +824,16 @@ extern "C" void evo_mgf_prescreen_cpp(
             bg_mgf[(size_t)g * 20 + a] = s;
         }
         if (has_rvq) {
-            for (int r = 0; r < 16; ++r) {
-                for (int a = 0; a < 20; ++a) {
-                    Er0[((size_t)g * 16 + r) * 20 + a] = std::exp(lg * (double)rvq_cb[(0 * 16 + r) * 20 + a]);
-                    Er1[((size_t)g * 16 + r) * 20 + a] = std::exp(lg * (double)rvq_cb[(1 * 16 + r) * 20 + a]);
-                    Er2[((size_t)g * 16 + r) * 20 + a] = std::exp(lg * (double)rvq_cb[(2 * 16 + r) * 20 + a]);
-                    Er3[((size_t)g * 16 + r) * 20 + a] = std::exp(lg * (double)rvq_cb[(3 * 16 + r) * 20 + a]);
+            for (int tc = 0; tc < 8; ++tc) {
+                const double lgt = lg * g_ha_rvq_conf[tc];
+                const size_t tbase = ((size_t)tc * n_ck + g) * 16;
+                for (int r = 0; r < 16; ++r) {
+                    for (int a = 0; a < 20; ++a) {
+                        Er0[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(0 * 16 + r) * 20 + a]);
+                        Er1[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(1 * 16 + r) * 20 + a]);
+                        Er2[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(2 * 16 + r) * 20 + a]);
+                        Er3[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(3 * 16 + r) * 20 + a]);
+                    }
                 }
             }
         }
@@ -827,10 +856,11 @@ extern "C" void evo_mgf_prescreen_cpp(
                 for (int g = 0; g < n_ck; ++g) {
                     double* acc = dst + (size_t)g * 20;
                     const double* eb = Eb.data() + ((size_t)g * 20 + ta) * 20;
-                    const double* e0 = Er0.data() + ((size_t)g * 16 + r0) * 20;
-                    const double* e1 = Er1.data() + ((size_t)g * 16 + r1) * 20;
-                    const double* e2 = Er2.data() + ((size_t)g * 16 + r2) * 20;
-                    const double* e3 = Er3.data() + ((size_t)g * 16 + r3) * 20;
+                    const size_t tc_s = (t_3di_flat ? (size_t)((t_3di_flat[j] >> 5) & 7u) : (size_t)0) * (size_t)n_ck + (size_t)g;
+                    const double* e0 = Er0.data() + (tc_s * 16 + r0) * 20;
+                    const double* e1 = Er1.data() + (tc_s * 16 + r1) * 20;
+                    const double* e2 = Er2.data() + (tc_s * 16 + r2) * 20;
+                    const double* e3 = Er3.data() + (tc_s * 16 + r3) * 20;
                     for (int a = 0; a < 20; ++a) {
                         double prod = eb[a] * e0[a] * e1[a] * e2[a] * e3[a];
                         if (prod > EXP25) prod = EXP25;
@@ -1018,8 +1048,8 @@ extern "C" void joint_mgf_target_solve_cpp(
     std::vector<double> Er0, Er1, Er2, Er3;
     std::vector<double> Etb((size_t)G * 256, 1.0);
     if (has_rvq) {
-        Er0.resize((size_t)G * 16 * 20); Er1.resize((size_t)G * 16 * 20);
-        Er2.resize((size_t)G * 16 * 20); Er3.resize((size_t)G * 16 * 20);
+        Er0.resize((size_t)8 * G * 16 * 20); Er1.resize((size_t)8 * G * 16 * 20);
+        Er2.resize((size_t)8 * G * 16 * 20); Er3.resize((size_t)8 * G * 16 * 20);
     }
     for (int g = 0; g < G; ++g) {
         const double lga = om * lam_grid[g], lg3 = al * lam_grid[g];
@@ -1035,13 +1065,18 @@ extern "C" void joint_mgf_target_solve_cpp(
             bg_aa[(size_t)g * 20 + a] = sa;
         }
         if (has_rvq) {
-            for (int r = 0; r < 16; ++r)
-                for (int a = 0; a < 20; ++a) {
-                    Er0[((size_t)g * 16 + r) * 20 + a] = std::exp(lga * (double)rvq_cb[(0 * 16 + r) * 20 + a]);
-                    Er1[((size_t)g * 16 + r) * 20 + a] = std::exp(lga * (double)rvq_cb[(1 * 16 + r) * 20 + a]);
-                    Er2[((size_t)g * 16 + r) * 20 + a] = std::exp(lga * (double)rvq_cb[(2 * 16 + r) * 20 + a]);
-                    Er3[((size_t)g * 16 + r) * 20 + a] = std::exp(lga * (double)rvq_cb[(3 * 16 + r) * 20 + a]);
+            for (int tc = 0; tc < 8; ++tc) {
+                const double lgt = lga * g_ha_rvq_conf[tc];
+                const size_t tbase = ((size_t)tc * G + g) * 16;
+                for (int r = 0; r < 16; ++r) {
+                    for (int a = 0; a < 20; ++a) {
+                        Er0[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(0 * 16 + r) * 20 + a]);
+                        Er1[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(1 * 16 + r) * 20 + a]);
+                        Er2[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(2 * 16 + r) * 20 + a]);
+                        Er3[(tbase + r) * 20 + a] = std::exp(lgt * (double)rvq_cb[(3 * 16 + r) * 20 + a]);
+                    }
                 }
+            }
         }
         if (has_tb) {
             for (int tb = 0; tb < 256; ++tb) {
@@ -1077,10 +1112,11 @@ extern "C" void joint_mgf_target_solve_cpp(
                 for (int g = 0; g < G; ++g) {
                     double* acc = da + (size_t)g * 20;
                     const double* eb = Eb.data() + ((size_t)g * 20 + ta) * 20;
-                    const double* e0 = Er0.data() + ((size_t)g * 16 + r0) * 20;
-                    const double* e1 = Er1.data() + ((size_t)g * 16 + r1) * 20;
-                    const double* e2 = Er2.data() + ((size_t)g * 16 + r2) * 20;
-                    const double* e3 = Er3.data() + ((size_t)g * 16 + r3) * 20;
+                    const size_t tc_s = (t_3di_flat ? (size_t)((t_3di_flat[j] >> 5) & 7u) : (size_t)0) * (size_t)G + (size_t)g;
+                    const double* e0 = Er0.data() + (tc_s * 16 + r0) * 20;
+                    const double* e1 = Er1.data() + (tc_s * 16 + r1) * 20;
+                    const double* e2 = Er2.data() + (tc_s * 16 + r2) * 20;
+                    const double* e3 = Er3.data() + (tc_s * 16 + r3) * 20;
                     for (int a = 0; a < 20; ++a) {
                         double prod = eb[a] * e0[a] * e1[a] * e2[a] * e3[a];
                         if (prod > EXP25) prod = EXP25;

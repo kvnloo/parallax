@@ -17,10 +17,11 @@ try:
         ("tau_batch", [_L] + [_P] * 5 + [_I, _D, _I, _P]),
         ("area_batch", [_L] + [_P] * 4 + [_D, _L, _D, _D, _I, _P]),
         ("survivors_v11", [_L] + [_P] * 14 + [_I, _I, _D, _D, _P, _P, _P]),
-        ("evo_mgf_two_sided_cpp", [_L, _L, _L, _I] + [_P] * 11 + [_I] + [_P] * 4 + [_D, _D, _I, _P]),
+        ("set_rvq_conf_lut_cpp", [_P]),
+        ("evo_mgf_two_sided_cpp", [_L, _L, _L, _I] + [_P] * 12 + [_I] + [_P] * 4 + [_D, _D, _I, _P]),
         ("joint_mgf_two_sided_cpp", [_L, _L, _L, _I] + [_P] * 9 + [_I] + [_P] * 6 + [_I, _P, _I] + [_P] * 5 + [_D, _D, _P, _D, _I, _P]),
         ("tau_3di_pairs_cpp", [_L, _L, _L] + [_P] * 10 + [_I, _P]),
-        ("evo_mgf_prescreen_cpp", [_L, _L, _L, _I] + [_P] * 12 + [_I] + [_P] * 4 + [_I, _P]),
+        ("evo_mgf_prescreen_cpp", [_L, _L, _L, _I] + [_P] * 13 + [_I] + [_P] * 4 + [_I, _P]),
         ("joint_mgf_query_precomp_cpp", [_L, _I] + [_P] * 7 + [_I, _P, _I] + [_P] * 3 + [_D, _D, _P, _I] + [_P] * 3),
         ("joint_mgf_target_solve_cpp", [_L, _L, _I] + [_P] * 10 + [_I, _P, _I] + [_P] * 4 + [_D, _P, _D, _P]),
     ]:

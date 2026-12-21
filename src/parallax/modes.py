@@ -24,18 +24,19 @@ import numpy as np
 import torch
 
 from .tables import (
+    rvq_conf_scale_lut,
     AA_ALPHABET, AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS,
     CALIBRATED_W_3DI_MAX, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_STOP_PEN,
     STOP_IDX, protein_to_aa_idx,
 )
 from .prefilter import AA_TO_M11, prefilter_unified_fast, prefilter_unified_cuda
 from .dp import (
-    fsw3_dual_score_batch_cpu, fsw3_dual_score_batch_cuda,
+    fsw3_dual_score_batch_cpu, set_rvq_conf_lut, fsw3_dual_score_batch_cuda,
     fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
 )
 from .evalue import (
     edge_corrected_area, pair_edge_corrected_area,
-    compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
+    compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, set_mgf_rvq_conf_lut, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
     clamped_exp_evalue,
 )
 from ._host_arrays import (
@@ -44,7 +45,7 @@ from ._host_arrays import (
 )
 from .engine import (
     ParallaxIndex, ParallaxModels, ParallaxBlock, index, search,
-    iter_sequence_chunks, read_sequences, _open_text_out,
+    iter_sequence_chunks as iter_sequence_chunks, _sequence_chunks, read_sequences, _open_text_out,
     parse_outfmt, format_hit_line, _block_fingerprint,
     SPARSE_TOP_K, DENSE_TOP_K, MIN_UNGAPPED_SCORE, DEFAULT_CHUNK_NT,
 )
@@ -71,6 +72,9 @@ def _blastp_chunk_against_block(
     win_q_len = q_aa_lens[win_q_idx].astype(np.int32)
     dev = models.device
     ha = blk._target_views()
+    _rvq_lut = rvq_conf_scale_lut(getattr(models, 'c_cal', None), getattr(idx, 't_conf_packed', False))
+    set_rvq_conf_lut(_rvq_lut, device=dev if use_gpu else None)
+    set_mgf_rvq_conf_lut(_rvq_lut)
     t_gpu = blk.get_gpu_dp(dev) if use_gpu else None
     use_gpu_blk = use_gpu and (t_gpu is not None) and (q_gpu is not None)
 
@@ -266,7 +270,7 @@ def _blastp_chunk_against_block(
                 ck_mask = prescreen_evo_mgf_survivors(
                     s_pq[e_need], s_pt[e_need], s_po[e_need], s_pl[e_need], lam_need_e,
                     s_offsets, q_aa_flat, ha["t_offsets"], ha["t_aa"], ha["t_rvq"],
-                    models.rvq_cb, BLOSUM62_NATS, models.aa_bg, True,
+                    models.rvq_cb, BLOSUM62_NATS, models.aa_bg, True, t_3di_flat=ha["t_3di"],
                 )
                 e_full = e_need[ck_mask]
                 if len(e_full) > 0:
@@ -274,7 +278,7 @@ def _blastp_chunk_against_block(
                         solve_yu_altschul_batch_fast, _stream.hardware_bytes(t_gpu), 6, 2,
                         s_pq[e_full], s_pt[e_full], s_po[e_full], s_pl[e_full], s_offsets, q_aa_flat,
                         ha["t_offsets"], ha["t_aa"], ha["t_rvq"], models.rvq_cb,
-                        BLOSUM62_NATS, models.aa_bg, 1.0, True,
+                        BLOSUM62_NATS, models.aa_bg, 1.0, True, t_3di_flat=ha["t_3di"],
                     )
         ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * s_inv * lam_ya_ratio.astype(np.float64) * sc_evo[nom_idx].astype(np.float64))
         if use_joint_channel:
@@ -417,7 +421,8 @@ def blastp(
 ):
     """Streaming, block-sharded protein-to-protein PARALLAX blastp using native stride-1 DP/TB."""
     t0 = time.perf_counter()
-    if models is None:
+    own_model = models is None
+    if own_model:
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
     idx = target_index if isinstance(target_index, ParallaxIndex) else ParallaxIndex(target_index)
     idx.check_model_compatibility(models)
@@ -437,7 +442,7 @@ def blastp(
     t_accum = {"t_encode_s": 0.0, "t_prefilter_s": 0.0, "t_align_s": 0.0, "t_evalue_s": 0.0, "n_dp_pairs": 0, "n_nom_survivors": 0}
 
     try:
-        for recs in iter_sequence_chunks(query_fasta, max_chunk_nt=chunk_aa):
+        for recs, exhausted in _sequence_chunks(query_fasta, chunk_aa):
             Nq = len(recs); n_queries_total += Nq
             q_names = [nm for nm, _ in recs]
             aa_list = [protein_to_aa_idx(seq) for _, seq in recs]
@@ -452,6 +457,8 @@ def blastp(
             else:
                 s3_t1, _, cf_l, _, q_pooled = models.runner.encode_aa_list(aa_list, need_pssm=False, need_pooled=want_pool, need_top2_conf=False)
                 prof_l = None
+            if own_model and exhausted:
+                models.runner = None
             s_offsets = np.zeros(Nq + 1, dtype=np.int64)
             if Nq > 0:
                 np.cumsum(q_aa_lens, out=s_offsets[1:])

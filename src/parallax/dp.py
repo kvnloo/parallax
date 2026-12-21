@@ -83,13 +83,14 @@ def compute_target_3di_bias_u8(
     return out
 
 
+_ONES_8 = np.ones(8, dtype=np.float32)
 _EMPTY_PROF = np.empty((0, 20), dtype=np.int8)
 
 
 @njit(fastmath=False, cache=True)
 def fsw3_score_pair_numba(
     q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, t_rvq, t_bias_u8, rvq_cb, b62, m3di,
-    go, ge, fs, stop_pen, reverse_target, q_stride=3, q_3di_prof=_EMPTY_PROF,
+    go, ge, fs, stop_pen, reverse_target, q_stride=3, q_3di_prof=_EMPTY_PROF, rvq_lut=_ONES_8,
 ) -> float:
     Lq = q_aa.shape[0]; Lt = t_aa.shape[0]
     qs_step = 1 if q_stride == 1 else 3
@@ -124,8 +125,9 @@ def fsw3_score_pair_numba(
             elif aa >= 20 or ta >= 20:
                 s_ij = -0.25
             else:
-                s_evo = (
-                    b62[ta, aa] + rvq_cb[0, r0[jm1], aa] + rvq_cb[1, r1[jm1], aa]
+                rg = float(rvq_lut[(int(t3d[jm1]) >> 5) & 7])
+                s_evo = b62[ta, aa] + rg * (
+                    rvq_cb[0, r0[jm1], aa] + rvq_cb[1, r1[jm1], aa]
                     + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
                 )
                 if al > 0.0:
@@ -163,7 +165,7 @@ def fsw3_score_batch_numba(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
-    go, ge, fs, stop_pen, reverse_target, q_stride=3, q_3di_prof_flat=_EMPTY_PROF,
+    go, ge, fs, stop_pen, reverse_target, q_stride=3, q_3di_prof_flat=_EMPTY_PROF, rvq_lut=_ONES_8,
 ) -> np.ndarray:
     P = pair_q_idx.shape[0]
     scores = np.empty(P, dtype=np.float32)
@@ -180,14 +182,14 @@ def fsw3_score_batch_numba(
         scores[k] = fsw3_score_pair_numba(
             q_aa_flat[qs:qe], q_3di_flat[qs:qe], q_alpha_flat[qs:qe], q_bias_flat[qs:qe],
             t_aa_flat[ts:te], t_3di_flat[ts:te], t_rvq_flat[ts:te], tb_s,
-            rvq_cb, b62, m3di, go, ge, fs, stop_pen, reverse_target, q_stride, pr_s,
+            rvq_cb, b62, m3di, go, ge, fs, stop_pen, reverse_target, q_stride, pr_s, rvq_lut,
         )
     return scores
 
 
 @njit(fastmath=False, cache=True)
 def fsw3_traceback_pair_numba(
-    q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, t_rvq, t_bias_u8, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3, q_3di_prof=_EMPTY_PROF,
+    q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, t_rvq, t_bias_u8, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3, q_3di_prof=_EMPTY_PROF, rvq_lut=_ONES_8,
 ):
     Lq = q_aa.shape[0]; Lt = t_aa.shape[0]
     qs_step = 1 if q_stride == 1 else 3
@@ -212,8 +214,9 @@ def fsw3_traceback_pair_numba(
             elif aa >= 20 or ta >= 20:
                 s_ij = -0.25
             else:
-                s_evo = (
-                    b62[ta, aa] + rvq_cb[0, r0[jm1], aa] + rvq_cb[1, r1[jm1], aa]
+                rg = float(rvq_lut[(int(t_3di[jm1]) >> 5) & 7])
+                s_evo = b62[ta, aa] + rg * (
+                    rvq_cb[0, r0[jm1], aa] + rvq_cb[1, r1[jm1], aa]
                     + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
                 )
                 if al > 0.0:
@@ -285,7 +288,7 @@ def fsw3_traceback_pair_numba(
 def fsw3_traceback_batch_numba(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-    t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3, q_3di_prof_flat=_EMPTY_PROF,
+    t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3, q_3di_prof_flat=_EMPTY_PROF, rvq_lut=_ONES_8,
 ):
     P = pair_q_idx.shape[0]
     out = np.zeros((P, 9), dtype=np.int32)
@@ -302,7 +305,7 @@ def fsw3_traceback_batch_numba(
         _, a_qs, a_qe, a_ts, a_te, alen, n_id, n_mm, n_go, n_fs = fsw3_traceback_pair_numba(
             q_aa_flat[qs:qe], q_3di_flat[qs:qe], q_alpha_flat[qs:qe], q_bias_flat[qs:qe],
             t_aa_flat[ts:te], t_3di_flat[ts:te], t_rvq_flat[ts:te], tb_s,
-            rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride, pr_s,
+            rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride, pr_s, rvq_lut,
         )
         out[k, 0] = a_qs; out[k, 1] = a_qe; out[k, 2] = a_ts; out[k, 3] = a_te
         out[k, 4] = alen; out[k, 5] = n_id; out[k, 6] = n_mm; out[k, 7] = n_go; out[k, 8] = n_fs
@@ -350,6 +353,9 @@ if _cand is not None:
         ]
         _HAS_CPP_TB = True
         _HAS_CPP_FP32 = True
+        if hasattr(_DUAL_LIB, "parallax_cpu_set_rvq_conf_lut"):
+            _DUAL_LIB.parallax_cpu_set_rvq_conf_lut.argtypes = [ctypes.c_void_p]
+            _DUAL_LIB.parallax_cpu_set_rvq_conf_lut.restype = None
         _is_i16_fn = getattr(_DUAL_LIB, 'parallax_cpu_dp_is_int16', None)
         if _is_i16_fn is not None:
             _is_i16_fn.restype = ctypes.c_int32
@@ -368,6 +374,9 @@ if _cand_cu is not None:
         _CUDA_LIB = _cand_cu
         _CUDA_LIB.parallax_cuda_upload_tables.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         _CUDA_LIB.parallax_cuda_upload_tables.restype = ctypes.c_int
+        if hasattr(_CUDA_LIB, "parallax_cuda_set_rvq_conf_lut"):
+            _CUDA_LIB.parallax_cuda_set_rvq_conf_lut.argtypes = [ctypes.c_void_p]
+            _CUDA_LIB.parallax_cuda_set_rvq_conf_lut.restype = ctypes.c_int
         if hasattr(_CUDA_LIB, "parallax_cuda_device_l2_sm"):
             _CUDA_LIB.parallax_cuda_device_l2_sm.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             _CUDA_LIB.parallax_cuda_device_l2_sm.restype = ctypes.c_int
@@ -399,6 +408,12 @@ if _cand_cu is not None:
                 ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
             ]
             _CUDA_LIB.parallax_cuda_fsw3_traceback.restype = ctypes.c_int
+            if hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_intervals"):
+                _intervals = _CUDA_LIB.parallax_cuda_fsw3_traceback_intervals
+                _intervals.argtypes = _CUDA_LIB.parallax_cuda_fsw3_traceback.argtypes + [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64, ctypes.c_void_p,
+                ]
+                _intervals.restype = ctypes.c_int
     except (OSError, AttributeError):
         _CUDA_LIB = None
 
@@ -447,13 +462,13 @@ def _rescore_fp32_subset(
     se = fsw3_score_batch_numba(
         pq_s, pt_s, po_s, pl_s, q_offsets, q_aa_flat, q_3di_flat, z, q_bias_flat,
         t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-        go, ge, fs, stop_pen, reverse_target, int(q_stride), _EMPTY_PROF,
+        go, ge, fs, stop_pen, reverse_target, int(q_stride), _EMPTY_PROF, _ACTIVE_RVQ_CONF_LUT,
     )
     sj = (
         fsw3_score_batch_numba(
             pq_s, pt_s, po_s, pl_s, q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
             t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-            g_oj, g_ej, f_sj, stop_pen, reverse_target, int(q_stride), pr_arr,
+            g_oj, g_ej, f_sj, stop_pen, reverse_target, int(q_stride), pr_arr, _ACTIVE_RVQ_CONF_LUT,
         )
         if compute_jnt else np.zeros(P_s, dtype=np.float32)
     )
@@ -530,19 +545,44 @@ def fsw3_dual_score_batch_cpu(
         pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
         q_offsets, q_aa_flat, q_3di_flat, z, q_bias_flat,
         t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-        go, ge, fs, stop_pen, reverse_target, 3, _EMPTY_PROF,
+        go, ge, fs, stop_pen, reverse_target, 3, _EMPTY_PROF, _ACTIVE_RVQ_CONF_LUT,
     )
     sj = (
         fsw3_score_batch_numba(
             pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
             q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
             t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-            g_oj, g_ej, f_sj, stop_pen, reverse_target, 3, pr_arr,
+            g_oj, g_ej, f_sj, stop_pen, reverse_target, 3, pr_arr, _ACTIVE_RVQ_CONF_LUT,
         )
         if compute_jnt else np.zeros(P, dtype=np.float32)
     )
     return se, sj
 
+
+
+_ACTIVE_RVQ_CONF_LUT = np.ones(8, dtype=np.float32)
+_CUDA_RVQ_LUT_KEY: dict[int, tuple] = {}
+
+
+def set_rvq_conf_lut(lut8: np.ndarray | None, device=None) -> np.ndarray:
+    """Upload the 8-entry target-confidence RVQ shrinkage table to CPU C++ and CUDA."""
+    global _ACTIVE_RVQ_CONF_LUT
+    arr = np.ones(8, dtype=np.float32) if lut8 is None else np.ascontiguousarray(lut8, dtype=np.float32).reshape(8)
+    _ACTIVE_RVQ_CONF_LUT = arr
+    if _DUAL_LIB is not None and hasattr(_DUAL_LIB, "parallax_cpu_set_rvq_conf_lut"):
+        _DUAL_LIB.parallax_cpu_set_rvq_conf_lut(arr.ctypes.data)
+    if _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_set_rvq_conf_lut") and device is not None:
+        import torch
+        _td = torch.device(device)
+        dev_idx = _td.index if _td.index is not None else torch.cuda.current_device()
+        key = tuple(float(x) for x in arr)
+        if _CUDA_RVQ_LUT_KEY.get(dev_idx) != key:
+            with torch.cuda.device(dev_idx):
+                rc = _CUDA_LIB.parallax_cuda_set_rvq_conf_lut(arr.ctypes.data)
+            if rc != 0:
+                raise RuntimeError(f"CUDA rvq_conf_lut upload failed with error {rc}")
+            _CUDA_RVQ_LUT_KEY[dev_idx] = key
+    return arr
 
 def _ensure_cuda_tables(rvq_cb: np.ndarray, b62: np.ndarray, m3di: np.ndarray, device=None):
     global _CUDA_TABLES_KEY
@@ -552,6 +592,7 @@ def _ensure_cuda_tables(rvq_cb: np.ndarray, b62: np.ndarray, m3di: np.ndarray, d
     torch.cuda.set_device(dev_idx)
     key = (rvq_cb.ctypes.data, float(rvq_cb.sum()), float(rvq_cb.flat[0]), b62.ctypes.data, m3di.ctypes.data)
     if _CUDA_TABLES_KEY.get(dev_idx) == key:
+        set_rvq_conf_lut(_ACTIVE_RVQ_CONF_LUT, device=dev_idx)
         return
     rvq_T = np.ascontiguousarray(rvq_cb.reshape(64, 20).T, dtype=np.float32)
     b62_T = np.ascontiguousarray(b62.T, dtype=np.float32)
@@ -560,6 +601,7 @@ def _ensure_cuda_tables(rvq_cb: np.ndarray, b62: np.ndarray, m3di: np.ndarray, d
     if rc != 0:
         raise RuntimeError(f"CUDA constant-table upload failed with error {rc}")
     _CUDA_TABLES_KEY[dev_idx] = key
+    set_rvq_conf_lut(_ACTIVE_RVQ_CONF_LUT, device=dev_idx)
 
 
 _CUDA_DEV_PROPS = {}
@@ -719,8 +761,35 @@ def fsw3_traceback_batch_fast(
         pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
         q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
         t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-        go, ge, fs, stop_pen, int(q_stride), pr_arr,
+        go, ge, fs, stop_pen, int(q_stride), pr_arr, _ACTIVE_RVQ_CONF_LUT,
     )
+
+
+def _trace_plan(order, pl, lt, workers, use_cta, s_chk_strips, step):
+    # One first-wave pair per active worker; the entire tail fits every slot so workers drain it safely.
+    q, t = pl[order].astype(np.int64), lt[order]
+    limit = np.iinfo(np.int32).max
+    if len(order) > limit or q.max() > limit - 31 or t.max() > limit - 1023:
+        raise OverflowError("CUDA traceback requires 32-bit task and strip indices")
+    span = 1024 if use_cta else s_chk_strips * 32
+    tape = span if use_cta else np.minimum(span, ((t + 63) // 64) * 64)
+    checks = np.maximum(0, (t - 1) // span)
+    rows = checks + (0 if use_cta else 1)
+    size = np.where((q >= step) & (t > 0), q * (tape + 8 * rows), 0)
+    active = min(workers, len(order))
+    if active < len(order):
+        cut = len(order) - active
+        pivot = np.partition(size, cut)[cut]
+        first = size > pivot
+        first[np.flatnonzero(size == pivot)[:active - int(first.sum())]] = True
+        order = np.concatenate((order[first], order[~first]))
+        size = size[first]
+    starts = np.empty(active + 1, dtype=np.int64)
+    starts[0] = 0
+    np.cumsum(size, out=starts[1:])
+    if np.any(starts[1:] < starts[:-1]):
+        raise OverflowError("CUDA traceback scratch size overflow")
+    return order, starts
 
 
 def fsw3_traceback_batch_cuda(
@@ -762,8 +831,7 @@ def fsw3_traceback_batch_cuda(
         if Ps == 0:
             continue
         order = idx_sub[np.argsort(-cells[idx_sub], kind="mergesort")]
-        s_pq = pq_np[order]; s_pt = pt_np[order]; s_po = po_np[order]; s_pl = pl_np[order]
-        max_lq = max(16, int(s_pl.max()) + 4)
+        max_lq = max(16, int(pl_np[order].max()) + 4)
         max_lt = max(1, int(lt_np[order].max()))
 
         if use_cta:
@@ -771,9 +839,6 @@ def fsw3_traceback_batch_cuda(
             max_ckpts = max(1, (max_lt - 1) // 1024)
             per_blk_b = max_lq * (max_ckpts * 8 + 1024)
             n_blocks = max(1, min(sm_count * 2, Ps, budget_b // max(1, per_blk_b)))
-            bnd_buf = torch.empty(1, dtype=torch.float32, device=dev)
-            ckpt_buf = torch.empty((n_blocks, max_ckpts, max_lq, 2), dtype=torch.float32, device=dev)
-            bt_buf = torch.empty((n_blocks, max_lq, 1024), dtype=torch.uint8, device=dev)
         else:
             # Memory-optimal O(sqrt(Lt)) Griewank checkpoint stride (single pass when max_lt <= s_chk)
             s_chk_strips = max(8, int(math.ceil(math.sqrt(max_lt * 8.0) / 32.0)))
@@ -782,30 +847,51 @@ def fsw3_traceback_batch_cuda(
             per_warp_b = max_lq * (8 + max_ckpts * 8 + s_chk)
             max_blocks = max(1, budget_b // max(1, per_warp_b * 8))
             n_blocks = max(1, min(sm_count * 4, max_blocks, (Ps + 7) // 8))
-            nw = n_blocks * 8
-            bnd_buf = torch.empty((nw, max_lq, 2), dtype=torch.float32, device=dev)
-            ckpt_buf = torch.empty((nw, max_ckpts, max_lq, 2), dtype=torch.float32, device=dev)
-            bt_buf = torch.empty((nw, s_chk_strips, max_lq, 32), dtype=torch.uint8, device=dev)
 
+        workers = n_blocks if use_cta else n_blocks * 8
+        intervals = getattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_intervals", None)
+        if intervals is not None:
+            order, starts = _trace_plan(order, pl_np, lt_np, workers, use_cta, s_chk_strips, 1 if q_stride == 1 else 3)
+            scratch = torch.empty(int(starts[-1]), dtype=torch.uint8, device=dev)
+            offsets = torch.from_numpy(starts).to(dev, non_blocking=True)
+            buffers = (0, 0, 0)
+            extra = (scratch.data_ptr(), offsets.data_ptr(), int(len(starts) - 1), int(scratch.numel()), torch.cuda.current_stream(dev).cuda_stream)
+            launch_trace = intervals
+        else:
+            bnd_buf = (torch.empty(1, dtype=torch.float32, device=dev) if use_cta else
+                       torch.empty((workers, max_lq, 2), dtype=torch.float32, device=dev))
+            ckpt_buf = torch.empty((workers, max_ckpts, max_lq, 2), dtype=torch.float32, device=dev)
+            bt_buf = torch.empty((workers, max_lq, s_chk_strips * 32), dtype=torch.uint8, device=dev)
+            buffers = (bnd_buf.data_ptr(), ckpt_buf.data_ptr(), bt_buf.data_ptr())
+            extra = ()
+            launch_trace = _CUDA_LIB.parallax_cuda_fsw3_traceback
+        s_pq = pq_np[order]; s_pt = pt_np[order]; s_po = po_np[order]; s_pl = pl_np[order]
         pq_g = torch.from_numpy(s_pq).to(dev, non_blocking=True)
         pt_g = torch.from_numpy(s_pt).to(dev, non_blocking=True)
         po_g = torch.from_numpy(s_po).to(dev, non_blocking=True)
         pl_g = torch.from_numpy(s_pl).to(dev, non_blocking=True)
         out_g = torch.empty((Ps, 9), dtype=torch.int32, device=dev)
-        rc = _CUDA_LIB.parallax_cuda_fsw3_traceback(
+        rc = launch_trace(
             int(Ps), pq_g.data_ptr(), pt_g.data_ptr(), po_g.data_ptr(), pl_g.data_ptr(),
             q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
             q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
             t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
             t_gpu["t_rvq"].data_ptr(), tb_ptr,
-            bnd_buf.data_ptr(), ckpt_buf.data_ptr(), bt_buf.data_ptr(),
+            *buffers,
             int(max_lq), int(s_chk_strips), int(max_ckpts), int(n_blocks),
             cursor.data_ptr(), 1 if use_cta else 0,
             float(go), float(ge), float(fs), float(stop_pen),
-            1 if use_jnt else 0, int(q_stride), qp_ptr, out_g.data_ptr(),
+            1 if use_jnt else 0, int(q_stride), qp_ptr, out_g.data_ptr(), *extra,
         )
         if rc != 0:
             raise RuntimeError(f"CUDA traceback kernel launch failed with error {rc}")
         torch.cuda.synchronize(dev)
-        out_tb[order] = out_g.cpu().numpy()
+        host = out_g.cpu().numpy()
+        if intervals is not None:
+            del scratch, offsets
+            if (host[:, 4] < 0).any():
+                raise RuntimeError("CUDA traceback scratch size mismatch")
+        else:
+            del bnd_buf, ckpt_buf, bt_buf
+        out_tb[order] = host
     return out_tb

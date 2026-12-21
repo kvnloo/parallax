@@ -1,3 +1,10 @@
+#include <cmath>
+#if defined(__has_include)
+#if __has_include(<cuda_bf16.h>)
+#include <cuda_bf16.h>
+#define PARALLAX_HAS_CUDA_BF16 1
+#endif
+#endif
 #include <math_constants.h>
 #include <cstdint>
 #include <cmath>
@@ -11,6 +18,10 @@ __constant__ float c_m3di[20 * 20];  // [q_3di * 20 + t_3di]
 __device__ __constant__ float c_tconf_sqrt[8] = {
     1.0f, 0.0f, 0.40824829f, 0.57735027f, 0.70710678f, 0.81649658f, 0.91287093f, 1.0f
 };
+__constant__ float c_rvq_conf[8] = {
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f
+};
+
 
 // =============================================================================
 // Shared helpers: conflict-free uniform-aa warp-shuffle substitution score
@@ -46,14 +57,15 @@ __device__ __forceinline__ void _warp_sub_score(
                     float pv = (lane < 20) ? ((float)q_3di_prof_flat[qp * 20 + lane] * 0.0625f) : 0.0f;
                     s3_v = __shfl_sync(0xffffffffu, pv, t3_st);
                 } else {
-                    float mv = (lane < 20) ? sh_m3di[(int)(q_3di_flat[qp] & 0x1F) * 20 + lane] : 0.0f;
+                    int q3_st = (int)(q_3di_flat[qp] & 0x1F);
+                    float mv = (lane < 20 && q3_st < 20) ? sh_m3di[q3_st * 20 + lane] : 0.0f;
                     s3_v = __shfl_sync(0xffffffffu, mv, t3_st);
                 }
             }
         }
         if (active_j) {
             if (ta_valid) {
-                float s_evo = s_b62 + s_r0 + s_r1 + s_r2 + s_r3;
+                float s_evo = s_b62 + c_rvq_conf[(t3d >> 5) & 7] * (s_r0 + s_r1 + s_r2 + s_r3);
                 se = s_evo;
                 if constexpr (NEED_JNT) {
                     if (al > 0.0f) {
@@ -178,7 +190,7 @@ __global__ void __launch_bounds__(128) fsw3_dual_warp_f32_kernel(
                     for (int a = 0; a < 20; ++a) {
                         float se, sj;
                         _warp_sub_score<false, false>(
-                            lane, a, active[c], valid[c], stop[c], ta, 0,
+                            lane, a, active[c], valid[c], stop[c], ta, (int)t3_raw,
                             rv & 15, (rv >> 4) & 15, (rv >> 8) & 15, (rv >> 12) & 15, 0.0f, 0,
                             nullptr, nullptr, nullptr, nullptr, sh_rvq, sh_b62, sh_m3di, false, stop_pen, -1e9f, se, sj
                         );
@@ -471,6 +483,13 @@ __device__ __forceinline__ int _walk_bt_block(
     return (ci < 0 || cj < 0) ? 1 : 0;
 }
 
+__device__ __forceinline__ bool trace_slot_fits(const int64_t* starts, int id, int n_slots,
+                                                int64_t bytes, int64_t arena_bytes) {
+    if (id < 0 || id >= n_slots) return false;
+    const int64_t lo = starts[id], hi = starts[id + 1];
+    return 0 <= lo && (lo % alignof(float2)) == 0 && lo <= hi && hi <= arena_bytes && bytes <= hi - lo;
+}
+
 template <bool USE_JNT, int QS_STEP, bool HAS_PROF>
 __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
     int32_t P,
@@ -483,9 +502,10 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
     const uint8_t* __restrict__ t_3di_flat, const uint16_t* __restrict__ t_rvq_flat,
     const uint8_t* __restrict__ t_bias_flat,
     float2* __restrict__ bnd_buf, float2* __restrict__ ckpt_buf, uint8_t* __restrict__ bt_buf,
-    int32_t max_lq_stride, int32_t s_chk_strips, int32_t max_ckpts, int32_t* __restrict__ cursor,
+    int32_t legacy_stride, int32_t s_chk_strips, int32_t max_ckpts, int32_t* __restrict__ cursor,
     float go, float ge, float fs, float stop_pen, const int8_t* __restrict__ q_3di_prof_flat,
-    int32_t* __restrict__ out_tb
+    int32_t* __restrict__ out_tb, uint8_t* __restrict__ arena,
+    const int64_t* __restrict__ starts, int32_t n_slots, int64_t arena_bytes
 ) {
     // Two-column diagonal tape traceback with exact sequential E recurrence (no __fmaf_rn),
     // exact zero-byte target confidence c_tconf_sqrt[(t_3di >> 5) & 7], and exact modulo row indexing.
@@ -504,17 +524,37 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
     const int warp_id = blockIdx.x * W + warp, s_chk = s_chk_strips * 32;
     const bool has_tbias = (t_bias_flat != nullptr);
     const float low = -1e9f;
-    float2* my_bnd = bnd_buf + (int64_t)warp_id * max_lq_stride;
-    float2* my_ckpt = ckpt_buf + (int64_t)warp_id * max_ckpts * max_lq_stride;
-    uint8_t* my_bt = bt_buf + (int64_t)warp_id * s_chk * max_lq_stride;
+    if (starts && warp_id >= P) return;
+    const unsigned first_wave = starts ? gridDim.x * W : 0u;
+    bool initial = starts != nullptr;
     while (true) {
-        int p = (lane == 0) ? atomicAdd(cursor, 1) : 0;
+        int p = 0;
+        if (lane == 0) {
+            p = initial ? warp_id : int(min(unsigned(P), first_wave + unsigned(atomicAdd(cursor, 1))));
+        }
+        initial = false;
         p = __shfl_sync(0xffffffffu, p, 0);
         if (p >= P) break;
         const int64_t qs = q_offsets[pair_q_idx[p]] + pair_q_off[p];
         const int64_t ts = t_offsets[pair_t_idx[p]];
         const int Lq = pair_q_len[p], Lt = (int)(t_offsets[pair_t_idx[p] + 1] - ts);
         if (Lq < QS_STEP || Lt < 1) { if (lane < 9) out_tb[(int64_t)p * 9 + lane] = 0; continue; }
+        const int32_t max_lq_stride = starts ? Lq : legacy_stride;
+        const int64_t checks = starts ? (Lt - 1) / s_chk : max_ckpts;
+        if (starts) {
+            const int64_t tape = min(s_chk, ((Lt - 1) / tile + 1) * tile);
+            const int64_t bytes = int64_t(Lq) * (sizeof(float2) * (1 + checks) + tape);
+            if (!trace_slot_fits(starts, warp_id, n_slots, bytes, arena_bytes)) {
+                if (lane == 0) out_tb[int64_t(p) * 9 + 4] = -1;
+                continue;
+            }
+        }
+        float2* my_bnd = starts ? reinterpret_cast<float2*>(arena + starts[warp_id]) :
+            bnd_buf + int64_t(warp_id) * max_lq_stride;
+        float2* my_ckpt = starts ? my_bnd + max_lq_stride :
+            ckpt_buf + int64_t(warp_id) * checks * max_lq_stride;
+        uint8_t* my_bt = starts ? reinterpret_cast<uint8_t*>(my_ckpt + checks * max_lq_stride) :
+            bt_buf + int64_t(warp_id) * s_chk * max_lq_stride;
         float best_h = 0.0f; int best_i = 0, best_j = 0;
         const bool single_pass = (Lt <= s_chk);
         const uint8_t* q_aa = q_aa_flat + qs;
@@ -553,7 +593,7 @@ __global__ void __launch_bounds__(128) fsw3_traceback_warp_ckpt_kernel(
                     for (int a = 0; a < 20; ++a) {
                         float se, sj;
                         _warp_sub_score<false, false>(
-                            lane, a, active[c], valid[c], stop[c], ta, 0,
+                            lane, a, active[c], valid[c], stop[c], ta, (int)t3_raw,
                             rv & 15, (rv >> 4) & 15, (rv >> 8) & 15, (rv >> 12) & 15, 0.0f, 0,
                             nullptr, nullptr, nullptr, nullptr, sh_rvq, sh_b62, sh_m3di, false, stop_pen, low, se, sj
                         );
@@ -688,9 +728,10 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
     const uint16_t* __restrict__ t_rvq_flat, const uint8_t* __restrict__ t_bias_flat,
     float2* __restrict__ ckpt_buf,  // (n_blocks, max_ckpts, max_lq_stride)
     uint8_t* __restrict__ bt_buf,   // (n_blocks, max_lq_stride, 1024)
-    int32_t max_lq_stride, int32_t max_ckpts, int32_t* __restrict__ cursor,
+    int32_t legacy_stride, int32_t max_ckpts, int32_t* __restrict__ cursor,
     float go, float ge, float fs, float stop_pen, const int8_t* __restrict__ q_3di_prof_flat,
-    int32_t* __restrict__ out_tb
+    int32_t* __restrict__ out_tb, uint8_t* __restrict__ arena,
+    const int64_t* __restrict__ starts, int32_t n_slots, int64_t arena_bytes
 ) {
     __shared__ float sh_rvq[20 * 64], sh_b62[20 * 20], sh_m3di[20 * 20];
     __shared__ double sh_we[32], sh_wi[32];
@@ -706,12 +747,16 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
     __syncthreads();
 
     const bool has_tbias = (t_bias_flat != nullptr);
-    float2* my_ckpt = ckpt_buf + (int64_t)blockIdx.x * (int64_t)max_ckpts * max_lq_stride;
-    uint8_t* my_bt = bt_buf + (int64_t)blockIdx.x * (int64_t)max_lq_stride * 1024;
     const float NEG_INF = -1e9f, lane_ge = (float)lane * ge, lp1_ge = (float)(lane + 1) * ge;
 
+    if (starts && blockIdx.x >= P) return;
+    const unsigned first_wave = starts ? gridDim.x : 0u;
+    bool initial = starts != nullptr;
     while (true) {
-        if (tid == 0) sh_ctrl[0] = atomicAdd(cursor, 1);
+        if (tid == 0) {
+            sh_ctrl[0] = initial ? int(blockIdx.x) : int(min(unsigned(P), first_wave + unsigned(atomicAdd(cursor, 1))));
+        }
+        initial = false;
         __syncthreads();
         const int32_t p = sh_ctrl[0];
         if (p >= P) break;
@@ -724,6 +769,18 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
             if (tid < 9) out_tb[(int64_t)p * 9 + tid] = 0;
             __syncthreads(); continue;
         }
+
+        const int32_t max_lq_stride = starts ? Lq : legacy_stride;
+        const int64_t checks = starts ? (Lt - 1) / 1024 : max_ckpts;
+        if (starts && !trace_slot_fits(starts, blockIdx.x, n_slots, int64_t(Lq) * (sizeof(float2) * checks + 1024), arena_bytes)) {
+            if (tid == 0) out_tb[int64_t(p) * 9 + 4] = -1;
+            __syncthreads();
+            continue;
+        }
+        float2* my_ckpt = starts ? reinterpret_cast<float2*>(arena + starts[blockIdx.x]) :
+            ckpt_buf + int64_t(blockIdx.x) * checks * max_lq_stride;
+        uint8_t* my_bt = starts ? reinterpret_cast<uint8_t*>(my_ckpt + checks * max_lq_stride) :
+            bt_buf + int64_t(blockIdx.x) * max_lq_stride * 1024;
 
         // Pass 1: 1024 cols/strip, store (H, E) checkpoint after every strip!
         float best_h = 0.0f; int32_t best_i = 0, best_j = 0;
@@ -1481,6 +1538,17 @@ int parallax_cuda_upload_tables(const float* rvq_T, const float* b62_T, const fl
     return (int)cudaMemcpyToSymbol(c_m3di, m3di, 20 * 20 * sizeof(float));
 }
 
+int parallax_cuda_set_rvq_conf_lut(const float* lut8) {
+    float tmp[8];
+    for (int i = 0; i < 8; ++i) {
+        float v = lut8 ? lut8[i] : 1.0f;
+        if (!(v >= 0.0f)) v = 0.0f;
+        if (v > 1.0f) v = 1.0f;
+        tmp[i] = v;
+    }
+    return (int)cudaMemcpyToSymbol(c_rvq_conf, tmp, 8 * sizeof(float));
+}
+
 int parallax_cuda_pack_target_u32_stream(
     int64_t N, const uint8_t* t_aa, const uint8_t* t_3di, const uint8_t* t_bias, uint32_t* out, cudaStream_t stream
 ) {
@@ -1535,23 +1603,30 @@ int parallax_cuda_fsw3_dual(
     return (int)cudaGetLastError();
 }
 
-int parallax_cuda_fsw3_traceback(
+int parallax_cuda_fsw3_traceback_intervals(
     int32_t P, const int32_t* pq, const int32_t* pt, const int32_t* po, const int32_t* pl,
     const int64_t* qo, const uint8_t* qa, const uint8_t* q3, const float* qal, const float* qbi,
     const int64_t* to, const uint8_t* ta, const uint8_t* t3, const uint16_t* trvq, const uint8_t* tbi,
     void* bnd_buf, void* ckpt_buf, uint8_t* bt_buf,
     int32_t max_lq, int32_t s_chk_strips, int32_t max_ckpts, int32_t n_blocks, int32_t* cursor, int32_t use_cta,
     float go, float ge, float fs, float stop_pen,
-    int32_t use_jnt, int32_t q_stride, const int8_t* qprof, int32_t* out_tb
+    int32_t use_jnt, int32_t q_stride, const int8_t* qprof, int32_t* out_tb,
+    uint8_t* arena, const int64_t* starts, int32_t n_slots, int64_t arena_bytes, cudaStream_t stream
 ) {
     if (P <= 0) return 0;
-    cudaMemsetAsync(cursor, 0, sizeof(int32_t));
+    if (starts) {
+        if (n_slots < 0 || arena_bytes < 0 || (arena_bytes && (!arena || (reinterpret_cast<uintptr_t>(arena) % alignof(float2)) != 0))) {
+            return int(cudaErrorInvalidValue);
+        }
+    }
+    const auto err = cudaMemsetAsync(cursor, 0, sizeof(int32_t), stream);
+    if (err != cudaSuccess) return int(err);
     int key = ((use_jnt != 0) ? 4 : 0) | ((q_stride == 1) ? 2 : 0) | ((qprof != nullptr) ? 1 : 0);
     if (!use_cta) {
-        #define LTW(UJ, QS, HP) fsw3_traceback_warp_ckpt_kernel<UJ, QS, HP><<<n_blocks * 2, 128>>>( \
+        #define LTW(UJ, QS, HP) fsw3_traceback_warp_ckpt_kernel<UJ, QS, HP><<<n_blocks * 2, 128, 0, stream>>>( \
             P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi, \
             (float2*)bnd_buf, (float2*)ckpt_buf, bt_buf, max_lq, s_chk_strips, max_ckpts, cursor, \
-            go, ge, fs, stop_pen, qprof, out_tb)
+            go, ge, fs, stop_pen, qprof, out_tb, arena, starts, n_slots, arena_bytes)
         switch (key) {
             case 0: LTW(false,3,false); break; case 1: LTW(false,3,true); break;
             case 2: LTW(false,1,false); break; case 3: LTW(false,1,true); break;
@@ -1560,9 +1635,9 @@ int parallax_cuda_fsw3_traceback(
         }
         #undef LTW
     } else {
-        #define LTC(UJ, QS, HP) fsw3_traceback_cta_ckpt_kernel<UJ, QS, HP><<<n_blocks, 1024>>>( \
+        #define LTC(UJ, QS, HP) fsw3_traceback_cta_ckpt_kernel<UJ, QS, HP><<<n_blocks, 1024, 0, stream>>>( \
             P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi, \
-            (float2*)ckpt_buf, bt_buf, max_lq, max_ckpts, cursor, go, ge, fs, stop_pen, qprof, out_tb)
+            (float2*)ckpt_buf, bt_buf, max_lq, max_ckpts, cursor, go, ge, fs, stop_pen, qprof, out_tb, arena, starts, n_slots, arena_bytes)
         switch (key) {
             case 0: LTC(false,3,false); break; case 1: LTC(false,3,true); break;
             case 2: LTC(false,1,false); break; case 3: LTC(false,1,true); break;
@@ -1572,6 +1647,21 @@ int parallax_cuda_fsw3_traceback(
         #undef LTC
     }
     return (int)cudaGetLastError();
+}
+
+int parallax_cuda_fsw3_traceback(
+    int32_t P, const int32_t* pq, const int32_t* pt, const int32_t* po, const int32_t* pl,
+    const int64_t* qo, const uint8_t* qa, const uint8_t* q3, const float* qal, const float* qbi,
+    const int64_t* to, const uint8_t* ta, const uint8_t* t3, const uint16_t* trvq, const uint8_t* tbi,
+    void* bnd_buf, void* ckpt_buf, uint8_t* bt_buf,
+    int32_t max_lq, int32_t s_chk_strips, int32_t max_ckpts, int32_t n_blocks, int32_t* cursor, int32_t use_cta,
+    float go, float ge, float fs, float stop_pen,
+    int32_t use_jnt, int32_t q_stride, const int8_t* qprof, int32_t* out_tb
+) {
+    return parallax_cuda_fsw3_traceback_intervals(
+        P, pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi,
+        bnd_buf, ckpt_buf, bt_buf, max_lq, s_chk_strips, max_ckpts, n_blocks, cursor, use_cta,
+        go, ge, fs, stop_pen, use_jnt, q_stride, qprof, out_tb, nullptr, nullptr, 0, 0, nullptr);
 }
 
 int parallax_cuda_prefilter_cache(
@@ -1692,7 +1782,7 @@ int parallax_cuda_prefilter_unified(
         g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow, s_b1, s_b2, cand_t, cand_s, nullptr, 0, 0);
 }
 
-int32_t parallax_native_abi_version() { return 12; }
+int32_t parallax_native_abi_version() { return 13; }
 
 } // extern "C"
 
@@ -1798,7 +1888,7 @@ __global__ void mgf_query_evo_cuda_kernel(
 __global__ void __launch_bounds__(220) mgf_target_evo_cuda_kernel(
     int64_t UT, int32_t G, const int64_t* __restrict__ uniq_t,
     const int64_t* __restrict__ t_offsets, const uint8_t* __restrict__ t_aa_flat,
-    const uint16_t* __restrict__ t_rvq_flat, int32_t has_rvq,
+    const uint8_t* __restrict__ t_3di_flat, const uint16_t* __restrict__ t_rvq_flat, int32_t has_rvq,
     const double* __restrict__ Eb, const double* __restrict__ Er0,
     const double* __restrict__ Er1, const double* __restrict__ Er2,
     const double* __restrict__ Er3, const double* __restrict__ bg_mgf,
@@ -1810,6 +1900,7 @@ __global__ void __launch_bounds__(220) mgf_target_evo_cuda_kernel(
     const int a = tid % 20;
     const int g_blk = tid / 20;  // 0..10
     __shared__ uint8_t sh_ta[256];
+    __shared__ uint8_t sh_t3[256];
     __shared__ uint16_t sh_rvq[256];
 
     const int64_t ti = uniq_t[u];
@@ -1821,7 +1912,7 @@ __global__ void __launch_bounds__(220) mgf_target_evo_cuda_kernel(
         const int cnt = (int)min((int64_t)256, te - j0);
         for (int k = tid; k < cnt; k += 220) {
             sh_ta[k] = t_aa_flat[j0 + k];
-            if (has_rvq) sh_rvq[k] = t_rvq_flat[j0 + k];
+            if (has_rvq) { sh_rvq[k] = t_rvq_flat[j0 + k]; sh_t3[k] = t_3di_flat ? t_3di_flat[j0 + k] : 0; }
         }
         __syncthreads();
         for (int k = 0; k < cnt; ++k) {
@@ -1830,16 +1921,18 @@ __global__ void __launch_bounds__(220) mgf_target_evo_cuda_kernel(
             n_v += 1.0;
             if (has_rvq) {
                 const uint16_t rc = sh_rvq[k];
+                const size_t tc_off = (size_t)((sh_t3[k] >> 5) & 7u) * (size_t)G;
                 const int r0 = rc & 15, r1 = (rc >> 4) & 15, r2 = (rc >> 8) & 15, r3 = (rc >> 12) & 15;
                 #pragma unroll
                 for (int m = 0; m < 4; ++m) {
                     const int g = g_blk + m * 11;
                     if (g < G) {
+                        const size_t tg = tc_off + (size_t)g;
                         double prod = __ldg(&Eb[((size_t)g * 20 + ta) * 20 + a])
-                                    * __ldg(&Er0[((size_t)g * 16 + r0) * 20 + a])
-                                    * __ldg(&Er1[((size_t)g * 16 + r1) * 20 + a])
-                                    * __ldg(&Er2[((size_t)g * 16 + r2) * 20 + a])
-                                    * __ldg(&Er3[((size_t)g * 16 + r3) * 20 + a]);
+                                    * __ldg(&Er0[(tg * 16 + r0) * 20 + a])
+                                    * __ldg(&Er1[(tg * 16 + r1) * 20 + a])
+                                    * __ldg(&Er2[(tg * 16 + r2) * 20 + a])
+                                    * __ldg(&Er3[(tg * 16 + r3) * 20 + a]);
                         if (prod > exp25) prod = exp25;
                         acc[m] += prod;
                     }
@@ -2012,7 +2105,7 @@ __global__ void __launch_bounds__(320) mgf_target_joint_cuda_kernel(
         const int cnt = (int)min((int64_t)256, te - j0);
         if (tid < cnt) {
             sh_ta[tid] = t_aa_flat[j0 + tid];
-            sh_t3[tid] = t_3di_flat[j0 + tid] & 31u;
+            sh_t3[tid] = t_3di_flat[j0 + tid];
             if (has_rvq) sh_rvq[tid] = t_rvq_flat[j0 + tid];
             if (has_tb) sh_tb[tid] = t_bias_flat[j0 + tid];
         }
@@ -2021,7 +2114,7 @@ __global__ void __launch_bounds__(320) mgf_target_joint_cuda_kernel(
             const int ta = sh_ta[k];
             if (ta >= 20) continue;
             n_v += 1.0;
-            const bool match3 = (sh_t3[k] == a);
+            const bool match3 = ((sh_t3[k] & 31u) == a);
             const int tbv = has_tb ? sh_tb[k] : 0;
             const uint16_t rc = has_rvq ? sh_rvq[k] : 0;
             const int r0 = rc & 15, r1 = (rc >> 4) & 15, r2 = (rc >> 8) & 15, r3 = (rc >> 12) & 15;
@@ -2031,11 +2124,12 @@ __global__ void __launch_bounds__(320) mgf_target_joint_cuda_kernel(
                 if (g < G) {
                     if (match3) acc_3[m] += has_tb ? __ldg(&Etb[(size_t)g * 256 + tbv]) : 1.0;
                     if (has_rvq) {
+                        const size_t tg = (size_t)((sh_t3[k] >> 5) & 7u) * (size_t)G + (size_t)g;
                         double prod = __ldg(&Eb[((size_t)g * 20 + ta) * 20 + a])
-                                    * __ldg(&Er0[((size_t)g * 16 + r0) * 20 + a])
-                                    * __ldg(&Er1[((size_t)g * 16 + r1) * 20 + a])
-                                    * __ldg(&Er2[((size_t)g * 16 + r2) * 20 + a])
-                                    * __ldg(&Er3[((size_t)g * 16 + r3) * 20 + a]);
+                                    * __ldg(&Er0[(tg * 16 + r0) * 20 + a])
+                                    * __ldg(&Er1[(tg * 16 + r1) * 20 + a])
+                                    * __ldg(&Er2[(tg * 16 + r2) * 20 + a])
+                                    * __ldg(&Er3[(tg * 16 + r3) * 20 + a]);
                         if (prod > exp25) prod = exp25;
                         acc_a[m] += prod;
                     } else {
@@ -2190,7 +2284,7 @@ extern "C" int parallax_cuda_evo_mgf(
     const int32_t* uq_idx, const int32_t* uq_off, const int32_t* uq_len,
     const int64_t* q_offsets, const uint8_t* q_aa_flat,
     const int64_t* uniq_t, const int64_t* t_offsets, const uint8_t* t_aa_flat,
-    const uint16_t* t_rvq_flat, int32_t has_rvq,
+    const uint8_t* t_3di_flat, const uint16_t* t_rvq_flat, int32_t has_rvq,
     const double* Eb, const double* Er0, const double* Er1, const double* Er2, const double* Er3,
     const double* bg_mgf, const double* aa_bg, const double* lam_grid,
     double lam_ref, double lam0, int32_t is_protein,
@@ -2202,7 +2296,7 @@ extern "C" int parallax_cuda_evo_mgf(
         UQ, uq_idx, uq_off, uq_len, q_offsets, q_aa_flat, aa_bg, is_protein, PI_Q, Q_OK
     );
     mgf_target_evo_cuda_kernel<<<(unsigned)UT, 220, 0, stream>>>(
-        UT, G, uniq_t, t_offsets, t_aa_flat, t_rvq_flat, has_rvq,
+        UT, G, uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, has_rvq,
         Eb, Er0, Er1, Er2, Er3, bg_mgf, exp25, E_T
     );
     mgf_solve_evo_cuda_kernel<<<(unsigned)((P + 255) / 256), 256, 0, stream>>>(
@@ -2263,4 +2357,76 @@ extern "C" int parallax_cuda_joint_mgf_tile(
         P, kmax, pair_q_inv, pair_t_inv, q_nres, t_lens, RQ, RT, tmp_y3, out_ratio
     );
     return (int)cudaGetLastError();
+}
+
+
+// Aligned 1024-coordinate bfloat16 RMS transform (sm_80+ bfloat16, one warp per row).
+#if defined(PARALLAX_HAS_CUDA_BF16)
+namespace {
+using bf = __nv_bfloat16;
+struct alignas(8) RmsPacket { bf a[4]; };
+
+template<int Width = 1024>
+__global__ void rms1024(int rows, const RmsPacket* __restrict__ x,
+                        const RmsPacket* __restrict__ gamma, RmsPacket* __restrict__ y,
+                        float eps) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= rows) return;
+    constexpr int Steps = Width / (4 * 32);
+    RmsPacket reg[Steps];
+    const int64_t start = int64_t(row) * (Width / 4) + lane;
+    float sums[4] = {};
+    #pragma unroll
+    for (int j = 0; j < Steps; ++j) {
+        const RmsPacket v = x[start + j * 32];
+        reg[j] = v;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float a = __bfloat162float(v.a[k]);
+            sums[k] = __fadd_rn(sums[k], __fmul_rn(a, a));
+        }
+    }
+    float s = sums[0];
+    #pragma unroll
+    for (int i = 1; i < 4; ++i) s = __fadd_rn(s, sums[i]);
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, d));
+    s = __shfl_sync(0xffffffffu, s, 0);
+    const float ms = __fmul_rn(s, 1.0f / Width);
+    const float inv = rsqrtf(__fadd_rn(ms, eps));
+    #pragma unroll
+    for (int j = 0; j < Steps; ++j) {
+        const RmsPacket w = gamma[lane + j * 32];
+        const RmsPacket v = reg[j];
+        RmsPacket norm;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const bf a = __float2bfloat16_rn(__fmul_rn(__bfloat162float(v.a[k]), inv));
+            norm.a[k] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(w.a[k]), __bfloat162float(a)));
+        }
+        y[start + j * 32] = norm;
+    }
+}
+} // namespace
+#endif
+
+extern "C" int parallax_cuda_rms1024(int rows, const void* px, const void* pg,
+                                     void* py, float eps, cudaStream_t stream) {
+#if defined(PARALLAX_HAS_CUDA_BF16)
+    if (rows < 16 || rows > (1 << 19) || !px || !pg || !py || px == py || pg == py ||
+        !std::isfinite(eps) || eps <= 0.0f ||
+        ((uintptr_t(px) | uintptr_t(pg) | uintptr_t(py)) & 7u)) {
+        return int(cudaErrorInvalidValue);
+    }
+    constexpr int warps = 4;
+    rms1024<<<(rows + warps - 1) / warps, warps * 32, 0, stream>>>(
+        rows, static_cast<const RmsPacket*>(px), static_cast<const RmsPacket*>(pg),
+        static_cast<RmsPacket*>(py), eps);
+    return int(cudaGetLastError());
+#else
+    (void)rows; (void)px; (void)pg; (void)py; (void)eps; (void)stream;
+    return int(cudaErrorNotSupported);
+#endif
 }

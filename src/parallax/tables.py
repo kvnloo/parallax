@@ -188,3 +188,21 @@ def protein_to_aa_idx(seq: str) -> np.ndarray:
 
 # Exact Henikoff & Henikoff (1992) ungapped BLOSUM62 relative entropy (0.6979 bits in nats)
 BLOSUM62_KL_NATS = 0.48374
+
+
+# Target 3Di confidence levels encoded in the upper 3 bits of t_3di (0 = unpacked legacy -> 1.0).
+TCONF_QUANT_LEVELS = (1.0, 0.0, 1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0, 4.0 / 6.0, 5.0 / 6.0, 1.0)
+
+
+def rvq_conf_scale_lut(c_cal: float | None, t_conf_packed: bool = True) -> np.ndarray:
+    """8-entry lookup table g(t_conf) = min(1.0, t_conf / c_cal) for target RVQ shrinkage.
+
+    Code 0 (unpacked legacy indexes) always maps to 1.0 so unpacked targets keep full RVQ weight.
+    """
+    if (not t_conf_packed) or c_cal is None or float(c_cal) <= 0.0:
+        return np.ones(8, dtype=np.float32)
+    cc = float(c_cal)
+    return np.array(
+        [1.0 if i == 0 else min(1.0, v / cc) for i, v in enumerate(TCONF_QUANT_LEVELS)],
+        dtype=np.float32,
+    )

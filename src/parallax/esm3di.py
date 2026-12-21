@@ -104,7 +104,9 @@ class ParallaxProstT5(nn.Module):
         except Exception:
             t5_cfg._attn_implementation = "eager"
             self.backbone = T5EncoderModel(t5_cfg)
-        d = int(t5_cfg.d_model)
+        self._init_heads(int(t5_cfg.d_model), head_pssm_type)
+
+    def _init_heads(self, d, head_pssm_type):
         self.hidden_size = d
         self.head_3di = MaskedProstT5CNN3DiHead(d)
         self.head_pssm_type = head_pssm_type
@@ -117,8 +119,9 @@ class ParallaxProstT5(nn.Module):
                 nn.Linear(d // 2, 20),
             )
 
-    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, need_pssm: bool = True):
-        h = self.backbone(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, need_pssm: bool = True, _workspace=None):
+        kwargs = {} if _workspace is None else {"_workspace": _workspace}
+        h = self.backbone(input_ids=input_ids, attention_mask=attention_mask, **kwargs).last_hidden_state
         h_res = h[:, 1:-1, :]
         # Right-padded layout is [<AA2fold>, L residues, </s>, <pad>...]; attention_mask[:, 2:]
         # is 1 on the L real residues and 0 on </s>/<pad>, eliminating <eos>/<pad> leakage into the Conv1d/Conv2d heads.
@@ -129,6 +132,27 @@ class ParallaxProstT5(nn.Module):
         else:
             pssm = None
         return pssm, l3, h_res
+
+
+def _load_encoder(raw, head, device, dtype):
+    if str(device).startswith("cuda"):
+        from ._relative import RelativeEncoder, make_config, supported, verify_relative_encoder_bitwise
+        if supported(device, dtype):
+            parsed = make_config(dict(raw))
+            if parsed is not None and verify_relative_encoder_bitwise(
+                str(device),
+                parsed.relative_attention_num_buckets,
+                parsed.relative_attention_max_distance,
+                parsed.layer_norm_epsilon,
+            ):
+                with torch.device("meta"):
+                    model = ParallaxProstT5.__new__(ParallaxProstT5)
+                    nn.Module.__init__(model)
+                    model.backbone = RelativeEncoder(parsed)
+                    model._init_heads(parsed.d_model, head)
+                    return model
+    with torch.device("meta"):
+        return ParallaxProstT5(raw, head_pssm_type=head)
 
 
 class ParallaxESM3Di(nn.Module):
@@ -185,6 +209,82 @@ class ParallaxESM3Di(nn.Module):
         return pssm, l3, h_res
 
 
+def _ordinary_group(k, value, scale, group):
+    if (
+        not isinstance(k, str)
+        or not k.startswith("backbone.")
+        or type(value) is not torch.Tensor
+        or type(scale) is not torch.Tensor
+        or value.device.type != "cpu"
+        or scale.device.type != "cpu"
+        or value.dtype != torch.int8
+        or scale.dtype != torch.float16
+        or value.layout != torch.strided
+        or scale.layout != torch.strided
+        or value.is_neg()
+        or scale.is_neg()
+        or scale.requires_grad
+        or value.ndim != 2
+        or not (0 < value.numel() <= (1 << 31) - 1)
+    ):
+        return False
+    rows, inner = value.shape
+    return (
+        inner % group == 0
+        and value.stride() == (inner, 1)
+        and scale.shape == (rows, inner // group, 1)
+        and scale.is_contiguous()
+    )
+
+
+def _packed_bytes(n, group):
+    return n + (n & 1) + 2 * (n // group)
+
+
+class _PackedStage:
+    def __init__(self, dims, group, device, dtype):
+        self.group = group
+        self.device = device
+        self.dtype = dtype
+        self.storage = torch.empty(
+            _packed_bytes(max(r * c for r, c in dims.values()), group),
+            dtype=torch.int8,
+            device=device,
+        )
+        self.dims = dims
+
+    def decode(self, key, raw, scales):
+        rows, cols = self.dims[key]
+        n = rows * cols
+        group = self.group
+        w = self.storage[:n].view_as(raw)
+        offset = n + (n & 1)
+        s = self.storage.narrow(0, offset, 2 * (n // group)).view(torch.float16).view_as(scales)
+        w.copy_(raw)
+        s.copy_(scales)
+        return (w.view(rows, cols // group, group).float() * s.float()).view_as(raw).to(self.dtype)
+
+
+def _staging(weights, scales, group, device, dtype):
+    if (
+        not weights
+        or group <= 0
+        or device is None
+        or not str(device).startswith("cuda")
+        or not isinstance(weights, dict)
+        or not isinstance(scales, dict)
+        or dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return None
+    if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        return None
+    dst = torch.device(device)
+    if dst.index is not None and dst.index != torch.cuda.current_device():
+        return None
+    dims = {k: tuple(v.shape) for k, v in weights.items() if _ordinary_group(k, v, scales.get(k), group)}
+    return _PackedStage(dims, group, device, dtype) if dims else None
+
+
 def unpack_int8_checkpoint(raw_sd: dict, target_dtype: torch.dtype, device: str | torch.device | None = None) -> dict:
     """Dequantize an int8_group_v1 or int8_per_channel_v1 weight-only checkpoint directly on target device."""
     fmt = raw_sd.get("_format") if isinstance(raw_sd, dict) else None
@@ -194,8 +294,11 @@ def unpack_int8_checkpoint(raw_sd: dict, target_dtype: torch.dtype, device: str 
     scales = raw_sd.get("scales", {})
     gs = int(raw_sd.get("group_size", 0)) if fmt == "int8_group_v1" else 0
     out = {}
+    stage = _staging(weights, scales, gs, device, target_dtype)
     for k, v in weights.items():
-        if k in scales:
+        if stage is not None and k in stage.dims:
+            out[k] = stage.decode(k, v, scales[k])
+        elif k in scales:
             dt = target_dtype if k.startswith("backbone.") else torch.float32
             vd = v.to(device=device, dtype=torch.float32) if device is not None else v.float()
             sc = scales[k].to(device=device, dtype=torch.float32) if device is not None else scales[k].float()
@@ -228,16 +331,6 @@ class FastESM3DiRunner:
         self.mask_id = int(cfg["mask_id"])
 
         hf_cache = cache_dir or os.environ.get("PARALLAX_HF_CACHE")
-        if self.arch == "prostt5_enc":
-            t5_cfg_p = self.model_dir / "t5_config.json"
-            t5_cfg_d = json.loads(t5_cfg_p.read_text()) if t5_cfg_p.exists() else cfg["t5_config"]
-            with torch.device("meta"):
-                self.model = ParallaxProstT5(t5_cfg_d, head_pssm_type=cfg.get("head_pssm_type", "resconv256"))
-        else:
-            esm_cfg_p = self.model_dir / "esm_config.json"
-            esm_cfg_d = json.loads(esm_cfg_p.read_text()) if esm_cfg_p.exists() else cfg.get("esm_config")
-            self.model = ParallaxESM3Di(cfg["repo_name"], cache_dir=hf_cache, esm_config_dict=esm_cfg_d, from_pretrained_backbone=False)
-
         try:
             raw_sd = torch.load(self.model_dir / "esm3di.pt", map_location="cpu", weights_only=True, mmap=True)
         except (TypeError, RuntimeError):
@@ -246,6 +339,16 @@ class FastESM3DiRunner:
         unpack_dev = self.device if (self.arch == "prostt5_enc" and self._is_cuda) else None
         sd = unpack_int8_checkpoint(raw_sd, target_dtype=target_dt, device=unpack_dev)
         del raw_sd
+
+        if self.arch == "prostt5_enc":
+            t5_cfg_p = self.model_dir / "t5_config.json"
+            t5_cfg_d = json.loads(t5_cfg_p.read_text()) if t5_cfg_p.exists() else cfg["t5_config"]
+            self.model = _load_encoder(t5_cfg_d, cfg.get("head_pssm_type", "resconv256"), self.device, self._amp_dtype)
+        else:
+            esm_cfg_p = self.model_dir / "esm_config.json"
+            esm_cfg_d = json.loads(esm_cfg_p.read_text()) if esm_cfg_p.exists() else cfg.get("esm_config")
+            self.model = ParallaxESM3Di(cfg["repo_name"], cache_dir=hf_cache, esm_config_dict=esm_cfg_d, from_pretrained_backbone=False)
+
         sd_clean = {k: v for k, v in sd.items() if not k.endswith("rotary_embeddings.inv_freq")}
         del sd
         missing, unexpected = self.model.load_state_dict(sd_clean, strict=False, assign=True)
@@ -267,10 +370,26 @@ class FastESM3DiRunner:
         """Run a list of length-bucketed batches; pools hidden states ON-DEVICE to avoid copying L*d tensors."""
         results = []
         dev_type = "cuda" if self._is_cuda else "cpu"
-        for b in batches:
+        batches = list(batches)
+
+        def padded(b):
+            length = max(len(x[3]) for x in b)
+            return min(max_win, ((length + 31) // 32) * 32) if (self._is_cuda and self.arch == "prostt5_enc") else length
+
+        work = None
+        shapes = None
+        if self._is_cuda and self.arch == "prostt5_enc":
+            from ._relative import RelativeEncoder
+            if isinstance(self.model.backbone, RelativeEncoder):
+                shapes = [
+                    (len(batch), pad + 2, all(len(row[3]) == pad for row in batch))
+                    for batch in batches
+                    for pad in [padded(batch)]
+                ]
+                work = self.model.backbone._work(shapes)
+        for i, b in enumerate(batches):
             B = len(b)
-            Lmax = max(len(x[3]) for x in b)
-            Lpad = min(max_win, ((Lmax + 31) // 32) * 32) if (self._is_cuda and self.arch == "prostt5_enc") else Lmax
+            Lpad = padded(b)
             ids_np = np.full((B, Lpad + 2), self.pad_id, dtype=np.int64)
             am_np = np.zeros((B, Lpad + 2), dtype=np.int64)
             ids_np[:, 0] = self.cls_id
@@ -292,7 +411,8 @@ class FastESM3DiRunner:
             am_t = torch.from_numpy(am_np).to(self.device, non_blocking=True)
             pool_mask = torch.from_numpy(pool_np) if need_pooled else None
             with torch.amp.autocast(dev_type, dtype=self._amp_dtype, enabled=self._is_cuda):
-                ps_b, l3_b, h_b = self.model(ids_t, am_t, need_pssm=need_pssm)
+                kwargs = {} if work is None else {"_workspace": (work, shapes[i][2])}
+                ps_b, l3_b, h_b = self.model(ids_t, am_t, need_pssm=need_pssm, **kwargs)
             l3_f = l3_b.float()
             if need_top2_conf:
                 p3 = F.softmax(l3_f, dim=-1)
@@ -361,6 +481,9 @@ class FastESM3DiRunner:
                     sub_out if bi == 0 else None,
                     prof_np[bi, :L] if prof_np is not None else None,
                 ))
+        if work is not None:
+            del work
+            torch.cuda.empty_cache()
         return results
 
     @torch.no_grad()

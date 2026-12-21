@@ -1,10 +1,10 @@
 """Shared ABI-checked native library loader for PARALLAX.
 
-Search order for the CPU C++ library (ABI v12):
+Search order for the CPU C++ library (ABI v13):
   1. User-compiled `parallax build-native` binary in `parallax/` (enables local AVX-512 / custom OpenMP).
   2. Precompiled portable binary bundled in the wheel at `parallax/_native/`.
 
-Search order for the CUDA native library (ABI v12, exact float32 DP):
+Search order for the CUDA native library (ABI v13, exact float32 DP):
   1. User-compiled `parallax build-native --cuda-arch auto` binary in `parallax/libparallax_cuda.so`.
   2. Precompiled multi-arch static-cudart binary bundled in Linux x86_64 wheels at `parallax/_native/libparallax_cuda.so`.
   3. Cached one-time host JIT build in `~/.cache/parallax/native/` when `nvcc` is available on a CUDA host.
@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 12
+NATIVE_ABI_VERSION = 13
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None

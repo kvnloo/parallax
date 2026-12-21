@@ -38,6 +38,7 @@ import torch
 
 from ._defaults import DEFAULT_BLOCK_AA_LIMIT, DEFAULT_CHUNK_NT
 from .tables import (
+    rvq_conf_scale_lut,
     BLOSUM62_KL_NATS, PROF_3DI_SCALE,
     AA_ALPHABET, AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS,
     CALIBRATED_W_3DI_MAX, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS,
@@ -54,13 +55,13 @@ from .prefilter import (
     prefilter_unified_fast, prefilter_unified_cuda, _HAS_CUDA_PREF,
 )
 from .dp import (
-    fsw3_dual_score_batch_cpu,
+    fsw3_dual_score_batch_cpu, set_rvq_conf_lut,
     _CPU_DP_IS_INT16, fsw3_dual_score_batch_cuda,
     fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
 )
 from .evalue import (
     EValueCalibrator, BLOSUM62_REL_ENTROPY_NATS, JOINT_REL_ENTROPY_NATS, _compute_analytical_joint_entropy,
-    edge_corrected_area, compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
+    edge_corrected_area, compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, set_mgf_rvq_conf_lut, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
     clamped_exp_evalue,
 )
 from ._host_arrays import (
@@ -77,7 +78,7 @@ DEFAULT_MODEL_URL = (
 )
 DEFAULT_MODEL_SHA256 = "3e3fd61037f6473d33578d2b0134d72397905490d16aec34fbe2b31306973cff"
 SCORING_VERSION = 11
-VERSIONED_ALP_FILENAME = "alp_dual_v11.json"
+VERSIONED_ALP_FILENAME = "alp_dual_v12.json"
 _BUNDLED_ALP_PATH = Path(__file__).resolve().parent / "_data" / VERSIONED_ALP_FILENAME
 
 # Uniform tiling & retrieval constants (identical across all query lengths and DB sizes)
@@ -275,21 +276,31 @@ def read_sequences(path: str | Path) -> list[tuple[str, str]]:
     return list(iter_sequences(path))
 
 
+_CHUNK_SEQS = 50_000
+
+
 def iter_sequence_chunks(
-    path: str | Path, max_chunk_nt: int = DEFAULT_CHUNK_NT, max_chunk_seqs: int = 50_000,
+    path: str | Path, max_chunk_nt: int = DEFAULT_CHUNK_NT, max_chunk_seqs: int = _CHUNK_SEQS,
 ) -> Iterator[list[tuple[str, str]]]:
     """Yield bounded-memory chunks of (name, seq) from a FASTA/FASTQ stream."""
+    for chunk, _ in _sequence_chunks(path, max_chunk_nt, max_chunk_seqs):
+        yield chunk
+
+
+def _sequence_chunks(path, max_chunk_nt, max_chunk_seqs=_CHUNK_SEQS):
+    # No lookahead: only a trailing partial chunk has observed end of input.
+    # A full chunk must stream immediately, even if it happens to be last.
     chunk: list[tuple[str, str]] = []
     acc_len = 0
     for rec in iter_sequences(path):
         chunk.append(rec)
         acc_len += len(rec[1])
         if acc_len >= max_chunk_nt or len(chunk) >= max_chunk_seqs:
-            yield chunk
+            yield chunk, False
             chunk = []
             acc_len = 0
     if chunk:
-        yield chunk
+        yield chunk, True
 
 
 def _resolve_device(device: str | None) -> str:
@@ -1119,6 +1130,9 @@ def _search_chunk_against_block(
 
     dev = models.device
     ha = blk._target_views()
+    _rvq_lut = rvq_conf_scale_lut(getattr(models, 'c_cal', None), getattr(idx, 't_conf_packed', False))
+    set_rvq_conf_lut(_rvq_lut, device=dev if use_gpu else None)
+    set_mgf_rvq_conf_lut(_rvq_lut)
     t_gpu = blk.get_gpu_dp(dev) if use_gpu else None
     use_gpu_blk = use_gpu and (t_gpu is not None) and (q_gpu is not None)
 
@@ -1384,7 +1398,7 @@ def _search_chunk_against_block(
                 ck_mask = prescreen_evo_mgf_survivors(
                     s_pq[e_need], s_pt[e_need], s_po[e_need], s_pl[e_need], lam_need_e,
                     qdata["s_offsets"], qdata["q_aa"], ha["t_offsets"], ha["t_aa"], ha["t_rvq"],
-                    models.rvq_cb, BLOSUM62_NATS, models.aa_bg, False,
+                    models.rvq_cb, BLOSUM62_NATS, models.aa_bg, False, t_3di_flat=ha["t_3di"],
                 )
                 e_full = e_need[ck_mask]
                 if len(e_full) > 0:
@@ -1392,7 +1406,7 @@ def _search_chunk_against_block(
                         solve_yu_altschul_batch_fast, _stream.hardware_bytes(t_gpu), 6, 2,
                         s_pq[e_full], s_pt[e_full], s_po[e_full], s_pl[e_full], qdata["s_offsets"], qdata["q_aa"],
                         ha["t_offsets"], ha["t_aa"], ha["t_rvq"], models.rvq_cb,
-                        BLOSUM62_NATS, models.aa_bg, 1.0, False,
+                        BLOSUM62_NATS, models.aa_bg, 1.0, False, t_3di_flat=ha["t_3di"],
                     )
         ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * s_inv * lam_ya_ratio.astype(np.float64) * sc_evo[nom_idx].astype(np.float64))
         if use_joint_channel:
@@ -1522,7 +1536,8 @@ def search(
 ):
     """Streaming, block-sharded PARALLAX blastx search (zero tuning knobs, bounded RAM for 100M+ reads & nr!)."""
     t0 = time.perf_counter()
-    if models is None:
+    own_model = models is None
+    if own_model:
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
     idx = target_index if isinstance(target_index, ParallaxIndex) else ParallaxIndex(target_index)
     idx.check_model_compatibility(models)
@@ -1625,13 +1640,16 @@ def search(
 
     try:
         multi_block = len(idx.blocks) > 1
-        chunk_iter = iter_sequence_chunks(query_fasta, max_chunk_nt=chunk_nt)
         if not multi_block:
             blk = idx.blocks[0] if idx.blocks else None
-            for recs in chunk_iter:
+            for recs, exhausted in _sequence_chunks(query_fasta, chunk_nt):
                 if blk is None:
                     n_queries_total += len(recs); continue
                 qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _prep_chunk(recs)
+                if own_model and exhausted:
+                    # The query arrays own all features. Scoring still needs
+                    # the codebooks and calibrators, but not the encoder.
+                    models.runner = None
                 q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias)
                 bh = _search_chunk_against_block(
                     qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
@@ -1647,6 +1665,7 @@ def search(
                 _emit_chunk(chained_all)
                 del q_gpu, qdata, q_alpha_joint, q_alpha_zero, q_bias, bh, chained_all
         else:
+            chunk_iter = iter_sequence_chunks(query_fasta, max_chunk_nt=chunk_nt)
             first_recs = next(chunk_iter, None)
             if first_recs is None:
                 pass
@@ -1655,6 +1674,8 @@ def search(
                 if second_recs is None:
                     # Single chunk across multiple blocks: chain per-block before release (zero block reload!)
                     qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _prep_chunk(first_recs)
+                    if own_model:
+                        models.runner = None
                     q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias)
                     merged: list[list[dict]] = [[] for _ in range(len(first_recs))]
                     for blk in idx.blocks:
@@ -1703,6 +1724,8 @@ def search(
                             chunk_nqs.append(len(recs))
                             n_chunks += 1
                             del qdata, q_alpha_joint, q_alpha_zero, q_bias, save_d
+                        if own_model:
+                            models.runner = None
                         for blk in idx.blocks:
                             for ci in range(n_chunks):
                                 with np.load(td / f"q_{ci:06d}.npz") as zf:
@@ -1830,6 +1853,9 @@ def calibrate_alp(
     _w_sub = [protein_to_aa_idx(recs[vi][1][:512]) for vi in perm[: min(500, len(perm))]]
     _ws3, _, _wcf, _, _, _wprof = models.runner.encode_aa_list(_w_sub, need_pssm=False, need_pooled=False, need_3di_prof=True)
     derived_c_cal = round(float(np.concatenate(_wcf).mean()), 4)
+    _cal_rvq_lut = rvq_conf_scale_lut(derived_c_cal, True)
+    set_rvq_conf_lut(_cal_rvq_lut, device=dev if use_gpu else None)
+    set_mgf_rvq_conf_lut(_cal_rvq_lut)
     _ws3_f = np.concatenate(_ws3)
     _wprof_f = np.concatenate(_wprof, axis=0).astype(np.float64) * (1.0 / PROF_3DI_SCALE)
     _wc3 = np.bincount(_ws3_f, minlength=20)[:20].astype(np.float64)
@@ -2025,7 +2051,7 @@ def calibrate_alp(
             syr = solve_yu_altschul_batch_fast(
                 spq, spt, spo, spl, qb_d["s_offsets"], qb_d["q_aa"],
                 ha_d["t_offsets"], ha_d["t_aa"], ha_d["t_rvq"], models.rvq_cb,
-                BLOSUM62_NATS, models.aa_bg, 1.0, is_prot,
+                BLOSUM62_NATS, models.aa_bg, 1.0, is_prot, t_3di_flat=ha_d["t_3di"],
             )
             if is_joint:
                 sy3 = solve_joint_product_mgf_ya_fast(

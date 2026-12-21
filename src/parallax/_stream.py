@@ -62,7 +62,7 @@ def tiled(fn, budget, target_pos, n_columns, *args, **kwargs):
     if not budget or len(pt) == 0:
         return fn(*args, **kwargs)
     offsets = args[target_pos]
-    cols = [x for x in (*args[target_pos+1:target_pos+1+n_columns], kwargs.get('t_rvq_flat')) if x is not None and len(x)]
+    cols = [x for x in (*args[target_pos+1:target_pos+1+n_columns], kwargs.get('t_rvq_flat'), kwargs.get('t_3di_flat')) if x is not None and len(x)]
     maps = [_mapping(x) for x in cols]
     if not maps or any(m is None for m in maps):
         return fn(*args, **kwargs)

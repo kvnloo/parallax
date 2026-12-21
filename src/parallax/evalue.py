@@ -325,12 +325,13 @@ def solve_yu_altschul_lambda(
 
 
 @njit(parallel=True, cache=True)
-def solve_yu_altschul_batch_cpu(
+def _solve_yu_altschul_batch_cpu_nb(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
-    q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
-    rvq_cb, b62, aa_bg, lam0: float, is_protein: bool = False,
+    q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat,
+    rvq_cb, b62, aa_bg, lam0: float, is_protein: bool, rvq_lut,
 ) -> np.ndarray:
     P = pair_q_idx.shape[0]
+    has_t3 = t_3di_flat.shape[0] == t_aa_flat.shape[0]
     out = np.empty(P, dtype=np.float32)
     for k in prange(P):
         si = pair_q_idx[k]; ti = pair_t_idx[k]
@@ -343,16 +344,31 @@ def solve_yu_altschul_batch_cpu(
         for j in range(Lt):
             ta = int(t_aa_flat[ts + j])
             if ta >= 20: continue
+            rg = float(rvq_lut[(int(t_3di_flat[ts + j]) >> 5) & 7]) if has_t3 else 1.0
             rc = int(t_rvq_flat[ts + j])
             r0 = rc & 15; r1 = (rc >> 4) & 15; r2 = (rc >> 8) & 15; r3 = (rc >> 12) & 15
             for a in range(20):
-                t_pssm[n_valid_t, a] = b62[ta, a] + rvq_cb[0, r0, a] + rvq_cb[1, r1, a] + rvq_cb[2, r2, a] + rvq_cb[3, r3, a]
+                t_pssm[n_valid_t, a] = b62[ta, a] + rg * (rvq_cb[0, r0, a] + rvq_cb[1, r1, a] + rvq_cb[2, r2, a] + rvq_cb[3, r3, a])
             n_valid_t += 1
         if n_valid_t <= 0:
             out[k] = lam0; continue
         t_pssm = t_pssm[:n_valid_t]
         out[k] = solve_yu_altschul_lambda(q_aa_flat[qs:qe], t_pssm, aa_bg, lam0, is_protein)
     return out
+
+
+def solve_yu_altschul_batch_cpu(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
+    rvq_cb, b62, aa_bg, lam0: float, is_protein: bool = False,
+    t_3di_flat: np.ndarray | None = None,
+) -> np.ndarray:
+    t3_nb = t_3di_flat if (t_3di_flat is not None and len(t_3di_flat) == len(t_aa_flat)) else np.empty(0, dtype=np.uint8)
+    return _solve_yu_altschul_batch_cpu_nb(
+        pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+        q_offsets, q_aa_flat, t_offsets, t_aa_flat, t3_nb, t_rvq_flat,
+        rvq_cb, b62, aa_bg, float(lam0), bool(is_protein), _ACTIVE_MGF_RVQ_LUT,
+    )
 
 
 @njit(cache=True)
@@ -753,8 +769,21 @@ def _quad_log_mgf_root(x0: float, y0: float, x1: float, y1: float, x2: float, y2
     return x0 + (-y0 / max(1e-15, y1 - y0)) * (x1 - x0)
 
 
+_ACTIVE_MGF_RVQ_LUT = np.ones(8, dtype=np.float32)
+
+
+def set_mgf_rvq_conf_lut(lut8: np.ndarray | None) -> np.ndarray:
+    """Set the active 8-entry target-confidence RVQ shrinkage LUT for CPU/GPU Layer-2 MGF."""
+    global _ACTIVE_MGF_RVQ_LUT
+    arr = np.ones(8, dtype=np.float32) if lut8 is None else np.ascontiguousarray(lut8, dtype=np.float32).reshape(8)
+    _ACTIVE_MGF_RVQ_LUT = arr
+    from ._host_arrays import lib as _arr_lib, ptr as _arr_ptr
+    if _arr_lib is not None and hasattr(_arr_lib, "set_rvq_conf_lut_cpp"):
+        _arr_lib.set_rvq_conf_lut_cpp(_arr_ptr(arr))
+    return arr
+
 @njit(parallel=True, cache=True)
-def _precompute_target_evo_mgf(uniq_t, t_offsets, t_aa_flat, t_rvq_flat, rvq_cb, b62, aa_bg, lam_grid):
+def _precompute_target_evo_mgf(uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, rvq_cb, b62, aa_bg, lam_grid, rvq_lut):
     U = uniq_t.shape[0]
     G = lam_grid.shape[0]
     bg_col = np.zeros((20, G), dtype=np.float64)
@@ -785,10 +814,10 @@ def _precompute_target_evo_mgf(uniq_t, t_offsets, t_aa_flat, t_rvq_flat, rvq_cb,
             r1 = (rc >> 4) & 15
             r2 = (rc >> 8) & 15
             r3 = (rc >> 12) & 15
+            rg = float(rvq_lut[(int(t_3di_flat[j]) >> 5) & 7]) if t_3di_flat.shape[0] == t_aa_flat.shape[0] else 1.0
             for a in range(20):
-                s_ja = (
-                    float(b62[ta, a])
-                    + float(rvq_cb[0, r0, a])
+                s_ja = float(b62[ta, a]) + rg * (
+                    float(rvq_cb[0, r0, a])
                     + float(rvq_cb[1, r1, a])
                     + float(rvq_cb[2, r2, a])
                     + float(rvq_cb[3, r3, a])
@@ -945,7 +974,7 @@ def compute_symmetric_bartlett_tau_3di_pairs(
 @njit(parallel=True, cache=True)
 def _precompute_target_joint_mgf(
     uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
-    rvq_cb, b62, aa_bg, bg3, al: float, lam_grid,
+    rvq_cb, b62, aa_bg, bg3, al: float, lam_grid, rvq_lut,
 ):
     U = uniq_t.shape[0]
     G = lam_grid.shape[0]
@@ -988,15 +1017,15 @@ def _precompute_target_joint_mgf(
                 if t3 < 20:
                     acc_3[t3, g] += math.exp(vb)
             if has_rvq:
+                rg = float(rvq_lut[(int(t_3di_flat[j]) >> 5) & 7])
                 rc = int(t_rvq_flat[j])
                 r0 = rc & 15
                 r1 = (rc >> 4) & 15
                 r2 = (rc >> 8) & 15
                 r3 = (rc >> 12) & 15
                 for a in range(20):
-                    s_ja = (
-                        float(b62[ta, a])
-                        + float(rvq_cb[0, r0, a])
+                    s_ja = float(b62[ta, a]) + rg * (
+                        float(rvq_cb[0, r0, a])
                         + float(rvq_cb[1, r1, a])
                         + float(rvq_cb[2, r2, a])
                         + float(rvq_cb[3, r3, a])
@@ -1200,6 +1229,7 @@ def prescreen_evo_mgf_survivors(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, lam_need,
     q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
     rvq_cb, b62, aa_bg, is_protein: bool = False,
+    t_3di_flat: np.ndarray | None = None,
 ) -> np.ndarray:
     """Exact 2-checkpoint convexity pre-screen: returns bool mask of pairs that may satisfy lam_e >= lam_need."""
     P = int(pair_q_idx.shape[0])
@@ -1224,12 +1254,17 @@ def prescreen_evo_mgf_survivors(
     rcb32 = np.ascontiguousarray(rvq_cb, dtype=np.float32) if has_rvq else np.zeros((1, 16, 20), dtype=np.float32)
     ck = np.ascontiguousarray(np.array([_LAM_GRID_EVO[24], _LAM_GRID_EVO[30]], dtype=np.float64))
     surv = np.ones(P, dtype=np.uint8)
+    t38 = (t_3di_flat if (t_3di_flat is not None and t_3di_flat.dtype == np.uint8 and t_3di_flat.flags.c_contiguous)
+           else (np.ascontiguousarray(t_3di_flat, dtype=np.uint8) if t_3di_flat is not None else np.empty(0, dtype=np.uint8)))
+    t3_ptr = _arr_ptr(t38) if len(t38) == len(ta8) else 0
+    if hasattr(_arr_lib, "set_rvq_conf_lut_cpp"):
+        _arr_lib.set_rvq_conf_lut_cpp(_arr_ptr(_ACTIVE_MGF_RVQ_LUT))
     _arr_lib.evo_mgf_prescreen_cpp(
         P, len(uq_idx), len(uniq_t64), len(ck),
         _arr_ptr(inv_q64), _arr_ptr(inv_t64), _arr_ptr(ln64),
         _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
         _arr_ptr(qo64), _arr_ptr(qa8),
-        _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(ta8), _arr_ptr(trvq16), int(has_rvq),
+        _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(ta8), t3_ptr, _arr_ptr(trvq16), int(has_rvq),
         _arr_ptr(rcb32), _arr_ptr(b62_f64), _arr_ptr(bg64),
         _arr_ptr(ck), int(bool(is_protein)),
         _arr_ptr(surv),
@@ -1241,6 +1276,7 @@ def solve_yu_altschul_batch_fast(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
     rvq_cb, b62, aa_bg, lam0: float, is_protein: bool = False,
+    t_3di_flat: np.ndarray | None = None,
 ) -> np.ndarray:
     """Two-sided RVQ-aware Karlin-Altschul MGF ratio (fixed lam_ref, G=44 quadratic, exact B62 symmetry)."""
     P = int(pair_q_idx.shape[0])
@@ -1264,20 +1300,28 @@ def solve_yu_altschul_batch_fast(
         rcb32 = np.ascontiguousarray(rvq_cb, dtype=np.float32) if has_rvq else np.zeros((1, 16, 20), dtype=np.float32)
         grid64 = np.ascontiguousarray(_LAM_GRID_EVO, dtype=np.float64)
         out = np.empty(P, dtype=np.float32)
+        t38 = (t_3di_flat if (t_3di_flat is not None and t_3di_flat.dtype == np.uint8 and t_3di_flat.flags.c_contiguous)
+               else (np.ascontiguousarray(t_3di_flat, dtype=np.uint8) if t_3di_flat is not None else np.empty(0, dtype=np.uint8)))
+        t3_ptr = _arr_ptr(t38) if len(t38) == len(ta8) else 0
+        if hasattr(_arr_lib, "set_rvq_conf_lut_cpp"):
+            _arr_lib.set_rvq_conf_lut_cpp(_arr_ptr(_ACTIVE_MGF_RVQ_LUT))
         _arr_lib.evo_mgf_two_sided_cpp(
             P, len(uq_idx), len(uniq_t64), len(grid64),
             _arr_ptr(inv_q64), _arr_ptr(inv_t64),
             _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
             _arr_ptr(qo64), _arr_ptr(qa8),
-            _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(ta8), _arr_ptr(trvq16), int(has_rvq),
+            _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(ta8), t3_ptr, _arr_ptr(trvq16), int(has_rvq),
             _arr_ptr(rcb32), _arr_ptr(b62_f64), _arr_ptr(bg64),
             _arr_ptr(grid64), float(lam_ref), float(lam0), int(bool(is_protein)),
             _arr_ptr(out),
         )
         return out
+    t3_nb = t_3di_flat if (t_3di_flat is not None and len(t_3di_flat) == len(t_aa_flat)) else np.empty(0, dtype=np.uint8)
+    rcb_nb = np.ascontiguousarray(rvq_cb, dtype=np.float32) if rvq_cb is not None else np.zeros((4, 16, 20), dtype=np.float32)
+    trvq_nb = t_rvq_flat if (t_rvq_flat is not None and len(t_rvq_flat) == len(t_aa_flat)) else np.zeros(len(t_aa_flat), dtype=np.uint16)
     E_T = _precompute_target_evo_mgf(
-        uniq_t64, t_offsets, t_aa_flat, t_rvq_flat,
-        rvq_cb, b62_f64, bg64, _LAM_GRID_EVO,
+        uniq_t64, t_offsets, t_aa_flat, t3_nb, trvq_nb,
+        rcb_nb, b62_f64, bg64, _LAM_GRID_EVO, _ACTIVE_MGF_RVQ_LUT,
     )
     return _solve_evo_two_sided_quad(
         pair_q_idx, inv_t64, pair_q_off, pair_q_len,
@@ -1317,6 +1361,8 @@ def solve_joint_product_mgf_ya_fast(
     has_tb = len(tb_arr) == len(t_3di_flat)
     uq_idx, uq_off, uq_len, inv_q64 = _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len)
     from ._host_arrays import lib as _arr_lib, ptr as _arr_ptr
+    if _arr_lib is not None and hasattr(_arr_lib, "set_rvq_conf_lut_cpp"):
+        _arr_lib.set_rvq_conf_lut_cpp(_arr_ptr(_ACTIVE_MGF_RVQ_LUT))
     if _arr_lib is not None and hasattr(_arr_lib, "joint_mgf_query_precomp_cpp") and hasattr(_arr_lib, "tau_3di_pairs_cpp"):
         qo64 = np.ascontiguousarray(q_offsets, dtype=np.int64)
         qa8 = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
@@ -1400,7 +1446,7 @@ def solve_joint_product_mgf_ya_fast(
         return (np.minimum(1.0, y3) / np.sqrt(np.maximum(1.0, tau3))).astype(np.float32)
     E_Ta, P_T3 = _precompute_target_joint_mgf(
         uniq_t64, t_offsets, t_aa_flat, t_3di_flat, trvq_arr, tb_arr,
-        rcb_arr, b62_f64, bg64, bg3, al, _LAM_GRID_JNT,
+        rcb_arr, b62_f64, bg64, bg3, al, _LAM_GRID_JNT, _ACTIVE_MGF_RVQ_LUT,
     )
     PI_Q, E_Q3, Q_OK = _precompute_query_joint_mgf(
         uq_idx, uq_off, uq_len,
@@ -1517,7 +1563,7 @@ def _init_cuda_mgf():
         from .dp import _CUDA_LIB as clib
         if clib is not None and hasattr(clib, "parallax_cuda_evo_mgf"):
             _L, _I, _D, _P = _ct.c_int64, _ct.c_int32, _ct.c_double, _ct.c_void_p
-            clib.parallax_cuda_evo_mgf.argtypes = [_L, _L, _L, _I] + [_P] * 11 + [_I] + [_P] * 8 + [_D, _D, _I] + [_P] * 5
+            clib.parallax_cuda_evo_mgf.argtypes = [_L, _L, _L, _I] + [_P] * 12 + [_I] + [_P] * 8 + [_D, _D, _I] + [_P] * 5
             clib.parallax_cuda_evo_mgf.restype = _I
             clib.parallax_cuda_joint_mgf_query.argtypes = [_L, _I] + [_P] * 7 + [_I, _P, _I] + [_P] * 5 + [_D, _I] + [_P] * 5 + [_I, _P, _P]
             clib.parallax_cuda_joint_mgf_query.restype = _I
@@ -1562,7 +1608,8 @@ def solve_yu_altschul_batch_cuda(
         grid_d = torch.from_numpy(grid).to(dev)
         if has_rvq:
             rcb = np.asarray(rvq_cb, dtype=np.float64)
-            Er = [torch.from_numpy(np.ascontiguousarray(np.exp(grid[:, None, None] * rcb[c][None, :, :]))).to(dev) for c in range(4)]
+            _l_tc = (_ACTIVE_MGF_RVQ_LUT.astype(np.float64)[:, None] * grid[None, :])[:, :, None, None]
+            Er = [torch.from_numpy(np.ascontiguousarray(np.exp(_l_tc * rcb[c][None, None, :, :]))).to(dev) for c in range(4)]
         else:
             Er = [torch.empty(1, dtype=torch.float64, device=dev) for _ in range(4)]
 
@@ -1589,6 +1636,7 @@ def solve_yu_altschul_batch_cuda(
                 uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
                 q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(),
                 ut_d.data_ptr(), t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(),
+                t_gpu["t_3di"].data_ptr() if ("t_3di" in t_gpu and len(t_gpu["t_3di"]) == len(t_gpu["t_aa"])) else 0,
                 t_gpu["t_rvq"].data_ptr() if has_rvq else 0, int(has_rvq),
                 Eb_d.data_ptr(), Er[0].data_ptr(), Er[1].data_ptr(), Er[2].data_ptr(), Er[3].data_ptr(),
                 bg_mgf_d.data_ptr(), aa_bg_d.data_ptr(), grid_d.data_ptr(),
@@ -1619,6 +1667,7 @@ def solve_yu_altschul_batch_cuda(
                     uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
                     q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(),
                     ut_d.data_ptr(), t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(),
+                    t_gpu["t_3di"].data_ptr() if ("t_3di" in t_gpu and len(t_gpu["t_3di"]) == len(t_gpu["t_aa"])) else 0,
                     t_gpu["t_rvq"].data_ptr() if has_rvq else 0, int(has_rvq),
                     Eb_d.data_ptr(), Er[0].data_ptr(), Er[1].data_ptr(), Er[2].data_ptr(), Er[3].data_ptr(),
                     bg_mgf_d.data_ptr(), aa_bg_d.data_ptr(), grid_d.data_ptr(),
@@ -1693,7 +1742,8 @@ def solve_joint_product_mgf_ya_cuda(
         grid_d = torch.from_numpy(grid).to(dev)
         if has_rvq:
             rcb = np.asarray(rvq_cb, dtype=np.float64)
-            Er = [torch.from_numpy(np.ascontiguousarray(np.exp((om * grid)[:, None, None] * rcb[c][None, :, :]))).to(dev) for c in range(4)]
+            _l_tc = (_ACTIVE_MGF_RVQ_LUT.astype(np.float64)[:, None] * (om * grid)[None, :])[:, :, None, None]
+            Er = [torch.from_numpy(np.ascontiguousarray(np.exp(_l_tc * rcb[c][None, None, :, :]))).to(dev) for c in range(4)]
         else:
             Er = [torch.empty(1, dtype=torch.float64, device=dev) for _ in range(4)]
 
