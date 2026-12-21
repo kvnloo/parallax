@@ -271,25 +271,26 @@ class FastESM3DiRunner:
             B = len(b)
             Lmax = max(len(x[3]) for x in b)
             Lpad = min(max_win, ((Lmax + 31) // 32) * 32) if (self._is_cuda and self.arch == "prostt5_enc") else Lmax
-            ids_t = torch.full((B, Lpad + 2), self.pad_id, dtype=torch.long)
-            am_t = torch.zeros((B, Lpad + 2), dtype=torch.long)
-            pool_mask = torch.zeros((B, Lpad), dtype=torch.float32) if need_pooled else None
+            ids_np = np.full((B, Lpad + 2), self.pad_id, dtype=np.int64)
+            am_np = np.zeros((B, Lpad + 2), dtype=np.int64)
+            ids_np[:, 0] = self.cls_id
+            pool_np = np.zeros((B, Lpad), dtype=np.float32) if need_pooled else None
+            valid_np = np.zeros((B, Lpad), dtype=np.float32) if sub_spans is not None else None
             for bi, (seq_i, st, en, sub, L_full) in enumerate(b):
                 L = len(sub)
-                ids_t[bi, 0] = self.cls_id
-                ids_t[bi, 1 : 1 + L] = torch.from_numpy(self.aa_map[np.minimum(sub, 21)])
-                ids_t[bi, 1 + L] = self.eos_id
-                am_t[bi, : L + 2] = 1
+                ids_np[bi, 1 : 1 + L] = self.aa_map[np.minimum(sub, 21)]
+                ids_np[bi, 1 + L] = self.eos_id
+                am_np[bi, : L + 2] = 1
+                if sub_spans is not None:
+                    valid_np[bi, :L] = (sub < 20)
                 if need_pooled:
-                    l_cut = 0 if (L_full <= max_win or st == 0) else (win_overlap // 2)
-                    r_cut = L if (L_full <= max_win or en == L_full) else (L - win_overlap // 2)
-                    ok = (sub[l_cut:r_cut] < 20).astype(np.float32)
-                    if ok.sum() > 0:
-                        pool_mask[bi, l_cut:r_cut] = torch.from_numpy(ok)
-                    else:
-                        pool_mask[bi, l_cut:r_cut] = 1.0
-            ids_t = ids_t.to(self.device, non_blocking=True)
-            am_t = am_t.to(self.device, non_blocking=True)
+                    lo = 0 if (L_full <= max_win or st == 0) else (win_overlap // 2)
+                    hi = L if (L_full <= max_win or en == L_full) else (L - win_overlap // 2)
+                    ok = sub[lo:hi] < 20
+                    pool_np[bi, lo:hi] = ok if ok.any() else 1.0
+            ids_t = torch.from_numpy(ids_np).to(self.device, non_blocking=True)
+            am_t = torch.from_numpy(am_np).to(self.device, non_blocking=True)
+            pool_mask = torch.from_numpy(pool_np) if need_pooled else None
             with torch.amp.autocast(dev_type, dtype=self._amp_dtype, enabled=self._is_cuda):
                 ps_b, l3_b, h_b = self.model(ids_t, am_t, need_pssm=need_pssm)
             l3_f = l3_b.float()
@@ -297,10 +298,9 @@ class FastESM3DiRunner:
                 p3 = F.softmax(l3_f, dim=-1)
                 ent = -(p3 * torch.log(p3.clamp_min(1e-9))).sum(dim=-1)
                 cf = (1.0 - ent / LN20).clamp(0.0, 1.0)
-                top2_idx = torch.topk(l3_f, k=2, dim=-1).indices
-                t1_np = top2_idx[:, :, 0].cpu().numpy().astype(np.uint8)
-                t2_np = top2_idx[:, :, 1].cpu().numpy().astype(np.uint8)
-                cf_np = cf.cpu().numpy().astype(np.float32)
+                top2_np = torch.topk(l3_f, k=2, dim=-1).indices.to(torch.uint8).cpu().numpy()
+                t1_np, t2_np = top2_np[:, :, 0], top2_np[:, :, 1]
+                cf_np = cf.cpu().numpy()
             else:
                 p3 = F.softmax(l3_f, dim=-1) if exp_m3di_t is not None else None
                 t1_np = torch.topk(l3_f, k=2, dim=-1).indices[:, :, 0].to(torch.uint8).cpu().numpy()
@@ -325,6 +325,13 @@ class FastESM3DiRunner:
             if sub_spans is not None:
                 sub_out = []
                 h_f = h_b.float()
+                valid_t = torch.from_numpy(valid_np).to(self.device, non_blocking=True)
+                records = []; sums = []
+                def _flush():
+                    if sums:
+                        vals = torch.stack(sums).cpu().numpy()
+                        sub_out.extend((slot, cnt, vec) for (slot, cnt), vec in zip(records, vals))
+                        sums.clear(); records.clear()
                 for bi, (seq_i, st, en, sub, L_full) in enumerate(b):
                     L = en - st
                     l_cut = 0 if (L_full <= max_win or st == 0) else (win_overlap // 2)
@@ -334,15 +341,15 @@ class FastESM3DiRunner:
                         ov0 = max(g0, sp_s); ov1 = min(g1, sp_e)
                         if ov1 > ov0:
                             s0, s1 = ov0 - st, ov1 - st
-                            ok = (sub[s0:s1] < 20).astype(np.float32)
-                            ok_sum = float(ok.sum())
+                            ok_sum = float(valid_np[bi, s0:s1].sum())
+                            seg = h_f[bi, s0:s1]
                             if ok_sum > 0.0:
-                                m_t = torch.from_numpy(ok).to(self.device).unsqueeze(-1)
-                                vec = (h_f[bi, s0:s1] * m_t).sum(dim=0).cpu().numpy().astype(np.float32)
-                                sub_out.append((out_slot, ok_sum, vec))
-                            else:
-                                vec = h_f[bi, s0:s1].sum(dim=0).cpu().numpy().astype(np.float32)
-                                sub_out.append((out_slot, float(s1 - s0), vec))
+                                seg = seg * valid_t[bi, s0:s1, None]
+                            sums.append(seg.sum(dim=0))
+                            records.append((out_slot, ok_sum if ok_sum > 0.0 else float(s1 - s0)))
+                            if len(sums) == B:
+                                _flush()
+                _flush()
             for bi, (seq_i, st, en, sub, L_full) in enumerate(b):
                 L = en - st
                 results.append((

@@ -28,28 +28,31 @@ def _find_nvcc() -> str | None:
     return None
 
 
+_PLAIN_LIBRARIES = ("parallax._native.libparallax_fast", "parallax._native.libparallax_arrays")
+
+
 class ParallaxBuildExt(build_ext):
     """Compile parallax_fast.cpp (and optionally multi-arch static-cudart fsw3_dual_cuda.cu) as plain C-ABI shared libraries."""
 
     def get_ext_filename(self, fullname: str) -> str:
         norm = fullname.replace("\\", "/").replace(".", "/")
-        if norm.endswith("parallax/_native/libparallax_fast"):
+        if norm.replace("/", ".") in _PLAIN_LIBRARIES:
             suffix = ".dylib" if sys.platform == "darwin" else ".so"
-            return os.path.join("parallax", "_native", f"libparallax_fast{suffix}")
+            return os.path.join("parallax", "_native", norm.rsplit("/", 1)[-1] + suffix)
         return super().get_ext_filename(fullname)
 
     def get_ext_fullpath(self, ext_name: str) -> str:
-        if ext_name == "parallax._native.libparallax_fast":
+        if ext_name in _PLAIN_LIBRARIES:
             base = self.build_lib
             if self.inplace:
                 base = self.get_finalized_command("build_py").get_package_dir("parallax._native")
                 suffix = ".dylib" if sys.platform == "darwin" else ".so"
-                return os.path.join(base, f"libparallax_fast{suffix}")
+                return os.path.join(base, ext_name.rsplit(".", 1)[-1] + suffix)
             return os.path.join(base, self.get_ext_filename(ext_name))
         return super().get_ext_fullpath(ext_name)
 
     def get_export_symbols(self, ext):
-        if ext.name == "parallax._native.libparallax_fast":
+        if ext.name in _PLAIN_LIBRARIES:
             return []
         return super().get_export_symbols(ext)
 
@@ -142,7 +145,14 @@ def _make_extensions() -> list[Extension]:
             language="c++",
             extra_compile_args=compile_args,
             extra_link_args=link_args,
-        )
+        ),
+        Extension(
+            name="parallax._native.libparallax_arrays",
+            sources=["src/parallax/csrc/host_arrays.cpp"],
+            language="c++",
+            extra_compile_args=compile_args + ["-fno-fast-math", "-ffp-contract=off"],
+            extra_link_args=link_args,
+        ),
     ]
 
 

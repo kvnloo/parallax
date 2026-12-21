@@ -19,24 +19,28 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import _stream
 import numpy as np
 import torch
 
 from .tables import (
     AA_ALPHABET, AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS,
     CALIBRATED_W_3DI_MAX, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_STOP_PEN,
-    STOP_IDX, dna_to_2strand_codons, protein_to_aa_idx,
+    STOP_IDX, protein_to_aa_idx,
 )
 from .prefilter import AA_TO_M11, prefilter_unified_fast, prefilter_unified_cuda
 from .dp import (
-    compute_3di_comp_bias_cpu,
     fsw3_dual_score_batch_cpu, fsw3_dual_score_batch_cuda,
     fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
 )
 from .evalue import (
-    edge_corrected_area, pair_edge_corrected_area, compute_pair_areas_batch_numba, compute_tau_batch_cpu,
-    solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast,
-    clamped_exp_evalue, score_survivors_batch_numba,
+    edge_corrected_area, pair_edge_corrected_area,
+    compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
+    clamped_exp_evalue,
+)
+from ._host_arrays import (
+    dna_to_2strand_codons, compute_3di_comp_bias_cpu, compute_tau_batch_cpu,
+    compute_pair_areas_batch_numba, score_survivors_batch_numba,
 )
 from .engine import (
     ParallaxIndex, ParallaxModels, ParallaxBlock, index, search,
@@ -77,7 +81,7 @@ def _blastp_chunk_against_block(
     k_cap = min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs))
 
     q_gpu_pref = {**q_gpu, "q_alpha": q_gpu["q_alpha_pref"]} if (q_gpu is not None and "q_alpha_pref" in q_gpu) else q_gpu
-    def _run_pref(wq_i, wq_o, wq_l, top_k):
+    def _run_pref(wq_i, wq_o, wq_l, top_k, store=False):
         if csr_gpu is not None:
             return prefilter_unified_cuda(
                 wq_i, wq_o, wq_l, q_gpu_pref, t_gpu, csr_gpu,
@@ -85,6 +89,7 @@ def _blastp_chunk_against_block(
                 blk.n_targets, top_k, csr["max_df"], MIN_UNGAPPED_SCORE,
                 True, use_joint_channel,
                 csr["w_m11"], csr["n_m11_keys"], csr["w_3di"], csr["n_3di_keys"], 1,
+                keep_ids_on_device=store,
             )
         return prefilter_unified_fast(
             wq_i, wq_o, wq_l, s_offsets, q_aa_flat, q_3di_flat,
@@ -102,7 +107,15 @@ def _blastp_chunk_against_block(
             csr["w_m11"], csr["n_m11_keys"], csr["w_3di"], csr["n_3di_keys"], 1,
         )
 
-    cand_t, _ = _run_pref(win_q_idx, win_q_off, win_q_len, k_init)
+    stored_ids = None
+    if csr_gpu is not None and k_init < k_cap <= 512 and W:
+        try:
+            stored_ids = _run_pref(win_q_idx, win_q_off, win_q_len, k_cap, store=True)
+            cand_t = stored_ids[:, :k_init].cpu().numpy()
+        except torch.cuda.OutOfMemoryError:
+            stored_ids = None
+    if stored_ids is None:
+        cand_t, _ = _run_pref(win_q_idx, win_q_off, win_q_len, k_init)
     valid_m = cand_t >= 0
     w_ids, _ = np.nonzero(valid_m)
     pair_q = win_q_idx[w_ids].astype(np.int32)
@@ -184,7 +197,11 @@ def _blastp_chunk_against_block(
                 lev = np.minimum(lev, clamped_exp_evalue(bonf * cal_j.K0 * laj, (cal_j.lam0 * linv) * lsj))
             need_ext = sat_w[lev <= min(evalue, 1e-3)]
             if len(need_ext) > 0:
-                ext_t, _ = _run_pref(win_q_idx[need_ext], win_q_off[need_ext], win_q_len[need_ext], k_cap)
+                if stored_ids is not None:
+                    rows = torch.as_tensor(need_ext, dtype=torch.long, device=stored_ids.device)
+                    ext_t = stored_ids.index_select(0, rows).cpu().numpy()
+                else:
+                    ext_t, _ = _run_pref(win_q_idx[need_ext], win_q_off[need_ext], win_q_len[need_ext], k_cap)
                 ext_new = ext_t[:, k_init:]
                 em = ext_new >= 0; ew, _ = np.nonzero(em)
                 if len(ew) > 0:
@@ -201,6 +218,7 @@ def _blastp_chunk_against_block(
                     keep[1:] = (pair_q[1:] != pair_q[:-1]) | (pair_t[1:] != pair_t[:-1])
                     pair_q = pair_q[keep]; pair_t = pair_t[keep]; sc_evo = sc_evo[keep]; sc_jnt = sc_jnt[keep]
                     pair_off = np.zeros(len(pair_q), dtype=np.int32); pair_len = q_aa_lens[pair_q].astype(np.int32)
+    del stored_ids
     t_accum["t_align_s"] += time.perf_counter() - t2
 
     t3 = time.perf_counter()
@@ -228,29 +246,66 @@ def _blastp_chunk_against_block(
     # first, dropping pairs with E_L2 > evalue before running Layer-3 reverse DP (delta_rev >= 0).
     s_pq = pair_q[nom_idx]; s_pt = pair_t[nom_idx]; s_po = pair_off[nom_idx]; s_pl = pair_len[nom_idx]
     if use_layer2_comp:
-        lam_ya_ratio = solve_yu_altschul_batch_fast(
-            s_pq, s_pt, s_po, s_pl, s_offsets, q_aa_flat,
-            ha["t_offsets"], ha["t_aa"], ha["t_rvq"], models.rvq_cb,
-            BLOSUM62_NATS, models.aa_bg, 1.0, True,
-        )
+        s_inv = inv_sq_tau[nom_idx]
+        e_need = np.nonzero(ev_nm_e[nom_idx] <= evalue)[0]
+        lam_ya_ratio = np.full(len(nom_idx), 0.05, dtype=np.float32)
+        if len(e_need) > 0:
+            gpu_e = solve_yu_altschul_batch_cuda(
+                s_pq[e_need], s_pt[e_need], s_po[e_need], s_pl[e_need],
+                q_gpu, t_gpu, models.rvq_cb, BLOSUM62_NATS, models.aa_bg, 1.0, True,
+            ) if use_gpu_blk else None
+            if gpu_e is not None:
+                lam_ya_ratio[e_need] = gpu_e
+            else:
+                lam_ref_e = float(_mgf_root_20x20_exact(np.ascontiguousarray(models.aa_bg, dtype=np.float64), np.ascontiguousarray(models.aa_bg, dtype=np.float64), np.ascontiguousarray(BLOSUM62_NATS, dtype=np.float64)))
+                en_idx = nom_idx[e_need]
+                den = np.maximum(1e-12, np.float64(cal_e.lam0) * inv_sq_tau[en_idx] * sc_evo[en_idx].astype(np.float64))
+                lam_need_e = compute_evo_prescreen_lam_need(
+                    bonf * cal_e.K0 * p_areas_e[en_idx], evalue, den, lam_ref_e,
+                )
+                ck_mask = prescreen_evo_mgf_survivors(
+                    s_pq[e_need], s_pt[e_need], s_po[e_need], s_pl[e_need], lam_need_e,
+                    s_offsets, q_aa_flat, ha["t_offsets"], ha["t_aa"], ha["t_rvq"],
+                    models.rvq_cb, BLOSUM62_NATS, models.aa_bg, True,
+                )
+                e_full = e_need[ck_mask]
+                if len(e_full) > 0:
+                    lam_ya_ratio[e_full] = _stream.tiled(
+                        solve_yu_altschul_batch_fast, _stream.hardware_bytes(t_gpu), 6, 2,
+                        s_pq[e_full], s_pt[e_full], s_po[e_full], s_pl[e_full], s_offsets, q_aa_flat,
+                        ha["t_offsets"], ha["t_aa"], ha["t_rvq"], models.rvq_cb,
+                        BLOSUM62_NATS, models.aa_bg, 1.0, True,
+                    )
+        ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * s_inv * lam_ya_ratio.astype(np.float64) * sc_evo[nom_idx].astype(np.float64))
         if use_joint_channel:
+            keep1 = np.nonzero((ev_l2_e <= evalue) | (ev_nm_j[nom_idx] <= evalue))[0]
+            if len(keep1) == 0:
+                t_accum["t_evalue_s"] += time.perf_counter() - t3
+                return per_q_hits
+            nom_idx = nom_idx[keep1]; s_pq = s_pq[keep1]; s_pt = s_pt[keep1]; s_po = s_po[keep1]; s_pl = s_pl[keep1]
+            lam_ya_ratio = lam_ya_ratio[keep1]; ev_l2_e = ev_l2_e[keep1]; s_inv = s_inv[keep1]
             lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
             j_need = np.nonzero(ev_nm_j[nom_idx] <= evalue)[0]
             if len(j_need) > 0:
-                lam_3d_ratio[j_need] = solve_joint_product_mgf_ya_fast(
-                    s_pq[j_need], s_pt[j_need], s_po[j_need], s_pl[j_need], s_offsets, q_aa_flat, q_3di_flat,
-                    q_alpha_joint, q_bias, ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
-                    BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), idx.bg3, True,
-                    q_3di_prof_flat=q_3di_prof, t_rvq_flat=ha["t_rvq"], rvq_cb=models.rvq_cb, w_3di=w3_cur,
-                )
-        else:
-            lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
-        s_inv = inv_sq_tau[nom_idx]
-        ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * s_inv * lam_ya_ratio.astype(np.float64) * sc_evo[nom_idx].astype(np.float64))
-        if use_joint_channel:
+                gpu_j = solve_joint_product_mgf_ya_cuda(
+                    s_pq[j_need], s_pt[j_need], s_po[j_need], s_pl[j_need],
+                    s_offsets, ha["t_offsets"], q_gpu, t_gpu,
+                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), idx.bg3, True, w_3di=w3_cur,
+                ) if use_gpu_blk else None
+                if gpu_j is not None:
+                    lam_3d_ratio[j_need] = gpu_j
+                else:
+                    lam_3d_ratio[j_need] = solve_joint_product_mgf_ya_fast(
+                        s_pq[j_need], s_pt[j_need], s_po[j_need], s_pl[j_need], s_offsets, q_aa_flat, q_3di_flat,
+                        q_alpha_joint, q_bias, ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
+                        BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), idx.bg3, True,
+                        q_3di_prof_flat=q_3di_prof, t_rvq_flat=ha["t_rvq"], rvq_cb=models.rvq_cb, w_3di=w3_cur,
+                        target_budget_bytes=_stream.hardware_bytes(t_gpu),
+                    )
             ev_l2_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * s_inv * lam_3d_ratio.astype(np.float64) * sc_jnt[nom_idx].astype(np.float64))
             l2_keep = np.nonzero(np.minimum(ev_l2_e, ev_l2_j) <= evalue)[0]
         else:
+            lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
             l2_keep = np.nonzero(ev_l2_e <= evalue)[0]
         if len(l2_keep) == 0:
             t_accum["t_evalue_s"] += time.perf_counter() - t3
@@ -422,6 +477,7 @@ def blastp(
             q_gpu = None
             if use_gpu and len(q_aa_flat) > 0:
                 torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
+                torch.cuda.empty_cache()
                 q_gpu = {
                     "s_offsets": torch.from_numpy(s_offsets).to(dev),
                     "q_aa": torch.from_numpy(q_aa_flat).to(dev),

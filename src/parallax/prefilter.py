@@ -405,6 +405,9 @@ if _HAS_CUDA_CSR:
         _CUDA_LIB.parallax_cuda_prefilter_unified.argtypes + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
     )
     _CUDA_LIB.parallax_cuda_prefilter_paged.restype = ctypes.c_int
+    if hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_cache'):
+        _CUDA_LIB.parallax_cuda_prefilter_cache.argtypes = _CUDA_LIB.parallax_cuda_prefilter_paged.argtypes + [ctypes.c_void_p, ctypes.c_int32]
+        _CUDA_LIB.parallax_cuda_prefilter_cache.restype = ctypes.c_int
 
 
 def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_params=None) -> dict | None:
@@ -530,6 +533,8 @@ def prefilter_unified_cuda(
     use_aa: bool, use_3di: bool,
     w_m11: int = 6, n_m11_keys: int = N_M11_6, w_3di: int = 5, n_3di_keys: int = N_3DI_5,
     q_stride: int = 3,
+    *,
+    keep_ids_on_device: bool = False,
 ):
     """Multi-CTA L2-resident packed-target GPU prefilter (exact parity with C++ & Numba, multi-GPU safe!)."""
     import torch
@@ -596,10 +601,22 @@ def prefilter_unified_cuda(
     while True:
         tasks_g = torch.empty((s_win, max_tpw, 2), dtype=torch.int64, device=dev)
         is_paged = "pages" in csr_gpu
+        replay = None
+        cached = getattr(_CUDA_LIB, "parallax_cuda_prefilter_cache", None)
+        if is_paged and cached is not None:
+            tiles = min(max_tpw, int(l2_bytes) // (4 * 128 * s_win))
+            if tiles > 0:
+                try:
+                    replay = torch.empty((s_win, tiles, 128), device=dev, dtype=torch.float32)
+                except torch.cuda.OutOfMemoryError:
+                    replay = None
         run_prefilter = (
             _CUDA_LIB.parallax_cuda_prefilter_paged if is_paged else _CUDA_LIB.parallax_cuda_prefilter_unified
         )
         page_args = (csr_gpu["pages"].data_ptr(), csr_gpu["page_bits"], _stream_cur) if is_paged else ()
+        if replay is not None:
+            run_prefilter = cached
+            page_args += (replay.data_ptr(), tiles)
         rc = run_prefilter(
             int(W), wq_t.data_ptr(), wo_t.data_ptr(), wl_t.data_ptr(),
             q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
@@ -624,11 +641,13 @@ def prefilter_unified_cuda(
             # Lossless task-buffer resize on overflow (e.g., ultra-long blastp query)
             max_tpw = max(max_tpw * 2, (-rc) + 4096)
             b1_scr.zero_(); b2_scr.zero_()
-            del tasks_g
+            del tasks_g, replay
             continue
         if rc != 0:
             raise RuntimeError(f"CUDA unified prefilter kernel launch failed with error {rc}")
         break
+    if keep_ids_on_device:
+        return cand_t_g
     return cand_t_g.cpu().numpy(), cand_s_g.cpu().numpy()
 
 def prefilter_unified_fast(

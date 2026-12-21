@@ -1,10 +1,10 @@
 """Shared ABI-checked native library loader for PARALLAX.
 
-Search order for the CPU C++ library (ABI v11):
+Search order for the CPU C++ library (ABI v12):
   1. User-compiled `parallax build-native` binary in `parallax/` (enables local AVX-512 / custom OpenMP).
   2. Precompiled portable binary bundled in the wheel at `parallax/_native/`.
 
-Search order for the CUDA native library (ABI v11, exact float32 DP):
+Search order for the CUDA native library (ABI v12, exact float32 DP):
   1. User-compiled `parallax build-native --cuda-arch auto` binary in `parallax/libparallax_cuda.so`.
   2. Precompiled multi-arch static-cudart binary bundled in Linux x86_64 wheels at `parallax/_native/libparallax_cuda.so`.
   3. Cached one-time host JIT build in `~/.cache/parallax/native/` when `nvcc` is available on a CUDA host.
@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 11
+NATIVE_ABI_VERSION = 12
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None
@@ -133,7 +133,7 @@ def _try_auto_jit_cuda_lib(major: int, minor: int) -> Path | None:
         cache_so.parent.mkdir(parents=True, exist_ok=True)
         tmp_so = cache_so.with_name(f".{cache_so.name}.{os.getpid()}.tmp")
         cmd = [
-            nvcc, "-O3", "-cudart", "static", "-Xcompiler", "-fPIC", "-shared", "-std=c++17",
+            nvcc, "-O3", "--fmad=false", "-cudart", "static", "-Xcompiler", "-fPIC", "-shared", "-std=c++17",
             f"-arch=sm_{major}{minor}", str(cu_src), "-o", str(tmp_so),
         ]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180, check=False)

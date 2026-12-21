@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.1] - 2026-12-21
+
+### Zero-Accuracy-Change Speed, RAM & VRAM Breakthrough
+- **2.04× faster matched 32-thread CDS search (78.96 s → 38.76 s 4-task mean vs v0.11.0, matching single-run separate-host DIAMOND `-F 15` 38.90 s ref.)** while cutting peak host `VmHWM` 33.4% (9,143 → 6,092 MB, -58.6% vs v0.10.2) and peak GPU VRAM 35 MB (15,150 → 15,115 MB, -28.4% vs v0.10.2); 10,000q scale throughput increases 1.53× (64.0 → 98.2 q/s).
+- **Exact FP64 GPU Layer-2 MGF & factored Bartlett `tau_3di` (`fsw3_dual_cuda.cu`, `evalue.py`):** Evaluates two-sided evolutionary (`G = 44`) and joint (`G = 44`) MGFs plus Newey–West `tau_3di` directly on device-resident `q_gpu`/`t_gpu` (`UT_CHUNK = 8,192` tiled, zero host `mmap` reads during GPU search), accelerating *Sulfolobus* Layer-2 + postprocessing 7.83× (80.15 s → 10.24 s) with 0.000e+00 (`evo`) and 5.96e-08 (`joint+tau`) GPU-vs-CPU parity.
+- **CPU `host_arrays.cpp` & 2-checkpoint convexity pre-screen:** Zero-`exp` L1-table C++ evolutionary/joint MGF, factored `tau_3di`, and exact 2-checkpoint convexity pre-screen (`-fno-fast-math -ffp-contract=off`) for CPU-only paths.
+- **Shorter-diagonal CUDA DP (`V = 2, W = 4`), 2-column tape traceback & prefilter replay:** Exact sequential `E` recurrence (no `__fmaf_rn`), `row %= max_lq_stride`, 4-read-ahead `__ldg` + Pass-0→1 prefilter replay cache, `stored_ids`, columnar `_compact.py` (480/480 exact), `MADV_DONTNEED` target streaming (`_stream.py`; `RssAnon` unavailable on gVisor), and host-packed encoder batching.
+- **Exact parity & `.pxdb` index compatibility:** 0 hit flips across all 24 open, internal, CDS, and null datasets (>1.5M rows); 6/146,622 (`cath40_blastp`) and 56/544,090 (*Sulfolobus*) 0.1–0.4-bit rounding shifts from exact sequential IEEE-754 DP (bringing CPU-vs-CUDA DP parity to 0.000e+00 across 132 adversarial shapes and 0.0 max bit diff across 28,409 CATH40 hits); reads v0.11.0 (`scoring_version = 11`) `.pxdb` indexes directly with zero rebuild required; 73 passed (CUDA) and 72 passed, 1 skipped (CPU-only) `pytest`, `python3 -W error -m build`, and `twine check --strict` pass.
+
 All notable changes to PARALLAX (`parallax-align`). Benchmarks for the current release are in the [README](README.md).
 
 ## v0.11.0 (2026-12-20)

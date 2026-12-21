@@ -60,7 +60,7 @@ static constexpr int32_t TCONF_SQRT_Q8[8] = {256, 0, 105, 148, 181, 209, 234, 25
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 11; }
+int32_t parallax_native_abi_version() { return 12; }
 #if defined(__AVX512BW__) || defined(__AVX2__)
 int32_t parallax_cpu_dp_is_int16() { return 1; }
 #else

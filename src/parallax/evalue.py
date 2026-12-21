@@ -1157,12 +1157,92 @@ def _solve_joint_two_sided_quad_factored(
     return out
 
 
+def _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len):
+    q_triples = np.ascontiguousarray(np.stack((
+        pair_q_idx.astype(np.int64), pair_q_off.astype(np.int64), pair_q_len.astype(np.int64)
+    ), axis=1))
+    q_keys = q_triples.view(np.dtype((np.void, q_triples.dtype.itemsize * 3))).ravel()
+    _, uq_first, inv_q = np.unique(q_keys, return_index=True, return_inverse=True)
+    return (
+        np.ascontiguousarray(pair_q_idx[uq_first], dtype=np.int32),
+        np.ascontiguousarray(pair_q_off[uq_first], dtype=np.int32),
+        np.ascontiguousarray(pair_q_len[uq_first], dtype=np.int32),
+        np.ascontiguousarray(inv_q, dtype=np.int64),
+    )
+
+
+
+
+
+def compute_evo_prescreen_lam_need(
+    scale: np.ndarray,
+    evalue: float,
+    den: np.ndarray,
+    lam_ref: float,
+) -> np.ndarray:
+    """Exact log-space required lambda for evolutionary MGF convexity pre-screen.
+
+    Caps the required exponent at ``700.0`` (matching ``math.exp(-700)`` underflow
+    in Layer 2/3) and floors ``scale`` at ``1e-300`` so neither large-database
+    ``evalue == 0.0`` overflows nor tiny-database ``scale < 1.0`` over-prunes.
+    """
+    sc_arr = np.asarray(scale, dtype=np.float64)
+    ev = float(evalue)
+    if ev > 0.0:
+        log_sc = np.log(np.maximum(1e-300, sc_arr))
+        num = np.minimum(700.0, np.maximum(0.0, log_sc - math.log(ev)))
+    else:
+        num = np.full(sc_arr.shape, 700.0, dtype=np.float64)
+    return (num / np.asarray(den, dtype=np.float64)) * float(lam_ref)
+
+
+def prescreen_evo_mgf_survivors(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, lam_need,
+    q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
+    rvq_cb, b62, aa_bg, is_protein: bool = False,
+) -> np.ndarray:
+    """Exact 2-checkpoint convexity pre-screen: returns bool mask of pairs that may satisfy lam_e >= lam_need."""
+    P = int(pair_q_idx.shape[0])
+    if P == 0:
+        return np.empty(0, dtype=bool)
+    from ._host_arrays import lib as _arr_lib, ptr as _arr_ptr
+    if _arr_lib is None or not hasattr(_arr_lib, "evo_mgf_prescreen_cpp"):
+        return np.ones(P, dtype=bool)
+    bg64 = np.ascontiguousarray(aa_bg, dtype=np.float64)
+    b62_f64 = np.ascontiguousarray(b62, dtype=np.float64)
+    uq_idx, uq_off, uq_len, inv_q64 = _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len)
+    uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+    uniq_t64 = np.ascontiguousarray(uniq_t, dtype=np.int64)
+    inv_t64 = np.ascontiguousarray(inv_t, dtype=np.int64)
+    ln64 = np.ascontiguousarray(lam_need, dtype=np.float64)
+    qo64 = np.ascontiguousarray(q_offsets, dtype=np.int64)
+    qa8 = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
+    to64 = np.ascontiguousarray(t_offsets, dtype=np.int64)
+    ta8 = np.ascontiguousarray(t_aa_flat, dtype=np.uint8)
+    has_rvq = (t_rvq_flat is not None and len(t_rvq_flat) == len(ta8) and rvq_cb is not None and rvq_cb.shape[0] == 4)
+    trvq16 = np.ascontiguousarray(t_rvq_flat, dtype=np.uint16) if has_rvq else np.empty(0, dtype=np.uint16)
+    rcb32 = np.ascontiguousarray(rvq_cb, dtype=np.float32) if has_rvq else np.zeros((1, 16, 20), dtype=np.float32)
+    ck = np.ascontiguousarray(np.array([_LAM_GRID_EVO[24], _LAM_GRID_EVO[30]], dtype=np.float64))
+    surv = np.ones(P, dtype=np.uint8)
+    _arr_lib.evo_mgf_prescreen_cpp(
+        P, len(uq_idx), len(uniq_t64), len(ck),
+        _arr_ptr(inv_q64), _arr_ptr(inv_t64), _arr_ptr(ln64),
+        _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
+        _arr_ptr(qo64), _arr_ptr(qa8),
+        _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(ta8), _arr_ptr(trvq16), int(has_rvq),
+        _arr_ptr(rcb32), _arr_ptr(b62_f64), _arr_ptr(bg64),
+        _arr_ptr(ck), int(bool(is_protein)),
+        _arr_ptr(surv),
+    )
+    return surv.astype(bool)
+
+
 def solve_yu_altschul_batch_fast(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
     rvq_cb, b62, aa_bg, lam0: float, is_protein: bool = False,
 ) -> np.ndarray:
-    """Two-sided RVQ-aware Karlin-Altschul MGF ratio (fixed lam_ref, G=36 quadratic, exact B62 symmetry)."""
+    """Two-sided RVQ-aware Karlin-Altschul MGF ratio (fixed lam_ref, G=44 quadratic, exact B62 symmetry)."""
     P = int(pair_q_idx.shape[0])
     if P == 0:
         return np.empty(0, dtype=np.float32)
@@ -1170,12 +1250,37 @@ def solve_yu_altschul_batch_fast(
     b62_f64 = np.ascontiguousarray(b62, dtype=np.float64)
     lam_ref = float(_mgf_root_20x20_exact(bg64, bg64, b62_f64))
     uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+    uniq_t64 = np.ascontiguousarray(uniq_t, dtype=np.int64)
+    inv_t64 = np.ascontiguousarray(inv_t, dtype=np.int64)
+    from ._host_arrays import lib as _arr_lib, ptr as _arr_ptr
+    if _arr_lib is not None and hasattr(_arr_lib, "evo_mgf_two_sided_cpp"):
+        uq_idx, uq_off, uq_len, inv_q64 = _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len)
+        qo64 = np.ascontiguousarray(q_offsets, dtype=np.int64)
+        qa8 = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
+        to64 = np.ascontiguousarray(t_offsets, dtype=np.int64)
+        ta8 = t_aa_flat if (t_aa_flat.dtype == np.uint8 and t_aa_flat.flags.c_contiguous) else np.ascontiguousarray(t_aa_flat, dtype=np.uint8)
+        has_rvq = (t_rvq_flat is not None and len(t_rvq_flat) == len(ta8) and rvq_cb is not None and rvq_cb.shape[0] == 4)
+        trvq16 = (t_rvq_flat if (t_rvq_flat.dtype == np.uint16 and t_rvq_flat.flags.c_contiguous) else np.ascontiguousarray(t_rvq_flat, dtype=np.uint16)) if has_rvq else np.empty(0, dtype=np.uint16)
+        rcb32 = np.ascontiguousarray(rvq_cb, dtype=np.float32) if has_rvq else np.zeros((1, 16, 20), dtype=np.float32)
+        grid64 = np.ascontiguousarray(_LAM_GRID_EVO, dtype=np.float64)
+        out = np.empty(P, dtype=np.float32)
+        _arr_lib.evo_mgf_two_sided_cpp(
+            P, len(uq_idx), len(uniq_t64), len(grid64),
+            _arr_ptr(inv_q64), _arr_ptr(inv_t64),
+            _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
+            _arr_ptr(qo64), _arr_ptr(qa8),
+            _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(ta8), _arr_ptr(trvq16), int(has_rvq),
+            _arr_ptr(rcb32), _arr_ptr(b62_f64), _arr_ptr(bg64),
+            _arr_ptr(grid64), float(lam_ref), float(lam0), int(bool(is_protein)),
+            _arr_ptr(out),
+        )
+        return out
     E_T = _precompute_target_evo_mgf(
-        uniq_t.astype(np.int64), t_offsets, t_aa_flat, t_rvq_flat,
+        uniq_t64, t_offsets, t_aa_flat, t_rvq_flat,
         rvq_cb, b62_f64, bg64, _LAM_GRID_EVO,
     )
     return _solve_evo_two_sided_quad(
-        pair_q_idx, inv_t.astype(np.int64), pair_q_off, pair_q_len,
+        pair_q_idx, inv_t64, pair_q_off, pair_q_len,
         q_offsets, q_aa_flat, E_T, bg64, _LAM_GRID_EVO, lam_ref, float(lam0), bool(is_protein),
     )
 
@@ -1189,6 +1294,7 @@ def solve_joint_product_mgf_ya_fast(
     t_rvq_flat: np.ndarray | None = None,
     rvq_cb: np.ndarray | None = None,
     w_3di: float | None = None,
+    target_budget_bytes: int = 0,
 ) -> np.ndarray:
     """Two-sided q_3di_prof + t_rvq Product-MGF ratio combined with Newey-West symmetric Bartlett tau_3di(Q,T)."""
     P = int(pair_q_idx.shape[0])
@@ -1204,24 +1310,105 @@ def solve_joint_product_mgf_ya_fast(
     trvq_arr = t_rvq_flat if (t_rvq_flat is not None and len(t_rvq_flat) == len(t_aa_flat)) else np.empty(0, dtype=np.uint16)
     rcb_arr = rvq_cb if (rvq_cb is not None and rvq_cb.shape[0] == 4) else np.zeros((1, 16, 20), dtype=np.float32)
     uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
-    E_Ta, P_T3 = _precompute_target_joint_mgf(
-        uniq_t.astype(np.int64), t_offsets, t_aa_flat, t_3di_flat, trvq_arr, tb_arr,
-        rcb_arr, b62_f64, bg64, bg3, al, _LAM_GRID_JNT,
-    )
+    uniq_t64 = np.ascontiguousarray(uniq_t, dtype=np.int64)
+    inv_t64 = np.ascontiguousarray(inv_t, dtype=np.int64)
     has_prof = (q_3di_prof_flat is not None) and (q_3di_prof_flat.shape[0] == q_aa_flat.shape[0])
     qp_arr = q_3di_prof_flat if has_prof else np.zeros((1, 20), dtype=np.int8)
     has_tb = len(tb_arr) == len(t_3di_flat)
-    # Factor per-query window stats ONCE per unique (q_idx, q_off, q_len) -> bit-identical, ~30x faster!
-    q_triples = np.ascontiguousarray(np.stack((pair_q_idx.astype(np.int64), pair_q_off.astype(np.int64), pair_q_len.astype(np.int64)), axis=1))
-    q_keys = q_triples.view(np.dtype((np.void, q_triples.dtype.itemsize * 3))).ravel()
-    _, uq_first, inv_q = np.unique(q_keys, return_index=True, return_inverse=True)
+    uq_idx, uq_off, uq_len, inv_q64 = _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len)
+    from ._host_arrays import lib as _arr_lib, ptr as _arr_ptr
+    if _arr_lib is not None and hasattr(_arr_lib, "joint_mgf_query_precomp_cpp") and hasattr(_arr_lib, "tau_3di_pairs_cpp"):
+        qo64 = np.ascontiguousarray(q_offsets, dtype=np.int64)
+        qa8 = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
+        q38 = np.ascontiguousarray(q_3di_flat, dtype=np.uint8)
+        qp8 = np.ascontiguousarray(qp_arr, dtype=np.int8)
+        qb32 = np.ascontiguousarray(q_bias_flat, dtype=np.float32)
+        to64 = np.ascontiguousarray(t_offsets, dtype=np.int64)
+        has_rvq = (len(trvq_arr) == len(t_aa_flat)) and (rcb_arr.shape[0] == 4)
+        rcb32 = np.ascontiguousarray(rcb_arr, dtype=np.float32)
+        grid64 = np.ascontiguousarray(_LAM_GRID_JNT, dtype=np.float64)
+        G = len(grid64)
+        # Precompute query stats ONCE across all target tiles!
+        PI_Q = np.zeros((len(uq_idx), 20), dtype=np.float64)
+        E_Q3 = np.zeros((len(uq_idx), G, 20), dtype=np.float64)
+        Q_OK = np.zeros(len(uq_idx), dtype=np.uint8)
+        _arr_lib.joint_mgf_query_precomp_cpp(
+            len(uq_idx), G, _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
+            _arr_ptr(qo64), _arr_ptr(qa8), _arr_ptr(q38), _arr_ptr(qp8), int(has_prof),
+            _arr_ptr(qb32), int(has_tb), _arr_ptr(m3_f64), _arr_ptr(bg64), _arr_ptr(bg3),
+            float(al), float(1.0 / PROF_3DI_SCALE), _arr_ptr(grid64), int(bool(is_protein)),
+            _arr_ptr(PI_Q), _arr_ptr(E_Q3), _arr_ptr(Q_OK),
+        )
+        # Keep zero-copy views on read-only mmap target arrays (no full-array copy!) and tile with MADV_DONTNEED!
+        from . import _stream as _st
+        ta8 = t_aa_flat if (t_aa_flat.dtype == np.uint8 and t_aa_flat.flags.c_contiguous) else np.ascontiguousarray(t_aa_flat, dtype=np.uint8)
+        t38 = t_3di_flat if (t_3di_flat.dtype == np.uint8 and t_3di_flat.flags.c_contiguous) else np.ascontiguousarray(t_3di_flat, dtype=np.uint8)
+        trvq16 = (trvq_arr if (trvq_arr.dtype == np.uint16 and trvq_arr.flags.c_contiguous) else np.ascontiguousarray(trvq_arr, dtype=np.uint16)) if has_rvq else np.empty(0, dtype=np.uint16)
+        tb8 = (tb_arr if (tb_arr.dtype == np.uint8 and tb_arr.flags.c_contiguous) else np.ascontiguousarray(tb_arr, dtype=np.uint8)) if has_tb else np.empty(0, dtype=np.uint8)
+        maps = [m for m in (_st._mapping(x) for x in (ta8, t38, trvq16, tb8)) if m is not None]
+        y3 = np.empty(P, dtype=np.float32)
+        tau3 = np.empty(P, dtype=np.float32)
+        b_aa = max(1, target_budget_bytes // 5) if (target_budget_bytes > 0 and maps and int(to64[-1]) > max(1, target_budget_bytes // 5)) else 0
+        if b_aa > 0:
+            keys = to64[pair_t_idx] // b_aa
+            perm = np.argsort(keys, kind="stable")
+            ks = keys[perm]
+            bnds = np.r_[0, np.flatnonzero(ks[1:] != ks[:-1]) + 1, P]
+            for a0, b0 in zip(bnds[:-1], bnds[1:]):
+                tk = perm[a0:b0]
+                ut_sub, it_sub = np.unique(pair_t_idx[tk], return_inverse=True)
+                ut_s64 = np.ascontiguousarray(ut_sub, dtype=np.int64)
+                it_s64 = np.ascontiguousarray(it_sub, dtype=np.int64)
+                iq_s64 = np.ascontiguousarray(inv_q64[tk], dtype=np.int64)
+                y_sub = np.empty(len(tk), dtype=np.float32)
+                t_sub = np.empty(len(tk), dtype=np.float32)
+                _arr_lib.joint_mgf_target_solve_cpp(
+                    len(tk), len(ut_s64), G, _arr_ptr(iq_s64), _arr_ptr(it_s64),
+                    _arr_ptr(PI_Q), _arr_ptr(E_Q3), _arr_ptr(Q_OK),
+                    _arr_ptr(ut_s64), _arr_ptr(to64), _arr_ptr(ta8), _arr_ptr(t38),
+                    _arr_ptr(trvq16), int(has_rvq), _arr_ptr(tb8), int(has_tb),
+                    _arr_ptr(rcb32), _arr_ptr(b62_f64), _arr_ptr(bg64), _arr_ptr(bg3),
+                    float(al), _arr_ptr(grid64), float(lam_ref), _arr_ptr(y_sub),
+                )
+                _arr_lib.tau_3di_pairs_cpp(
+                    len(tk), len(uq_idx), len(ut_s64), _arr_ptr(iq_s64), _arr_ptr(it_s64),
+                    _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
+                    _arr_ptr(qo64), _arr_ptr(q38), _arr_ptr(ut_s64), _arr_ptr(to64), _arr_ptr(t38),
+                    int(bool(is_protein)), _arr_ptr(t_sub),
+                )
+                y3[tk] = y_sub
+                tau3[tk] = t_sub
+                for m in maps:
+                    _st._forget(m)
+        else:
+            _arr_lib.joint_mgf_target_solve_cpp(
+                P, len(uniq_t64), G, _arr_ptr(inv_q64), _arr_ptr(inv_t64),
+                _arr_ptr(PI_Q), _arr_ptr(E_Q3), _arr_ptr(Q_OK),
+                _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(ta8), _arr_ptr(t38),
+                _arr_ptr(trvq16), int(has_rvq), _arr_ptr(tb8), int(has_tb),
+                _arr_ptr(rcb32), _arr_ptr(b62_f64), _arr_ptr(bg64), _arr_ptr(bg3),
+                float(al), _arr_ptr(grid64), float(lam_ref), _arr_ptr(y3),
+            )
+            _arr_lib.tau_3di_pairs_cpp(
+                P, len(uq_idx), len(uniq_t64), _arr_ptr(inv_q64), _arr_ptr(inv_t64),
+                _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
+                _arr_ptr(qo64), _arr_ptr(q38), _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(t38),
+                int(bool(is_protein)), _arr_ptr(tau3),
+            )
+            for m in maps:
+                _st._forget(m)
+        return (np.minimum(1.0, y3) / np.sqrt(np.maximum(1.0, tau3))).astype(np.float32)
+    E_Ta, P_T3 = _precompute_target_joint_mgf(
+        uniq_t64, t_offsets, t_aa_flat, t_3di_flat, trvq_arr, tb_arr,
+        rcb_arr, b62_f64, bg64, bg3, al, _LAM_GRID_JNT,
+    )
     PI_Q, E_Q3, Q_OK = _precompute_query_joint_mgf(
-        pair_q_idx[uq_first], pair_q_off[uq_first], pair_q_len[uq_first],
+        uq_idx, uq_off, uq_len,
         q_offsets, q_aa_flat, q_3di_flat, qp_arr, q_bias_flat, has_prof, has_tb,
         m3_f64, bg64, bg3, al, float(1.0 / PROF_3DI_SCALE), _LAM_GRID_JNT, bool(is_protein),
     )
     y3 = _solve_joint_two_sided_quad_factored(
-        inv_q.astype(np.int64), inv_t.astype(np.int64), PI_Q, E_Q3, Q_OK,
+        inv_q64, inv_t64, PI_Q, E_Q3, Q_OK,
         E_Ta, P_T3, _LAM_GRID_JNT, lam_ref,
     )
     tau3 = compute_symmetric_bartlett_tau_3di_pairs(
@@ -1313,3 +1500,264 @@ def score_survivors_batch_numba(
         else:
             out_ev[ii] = ev_e; out_bits[ii] = b_e; out_ch_j[ii] = 0
     return out_ev, out_bits, out_ch_j
+
+_CUDA_MGF_INIT = False
+_CUDA_EVO_MGF_FN = None
+_CUDA_JNT_Q_FN = None
+_CUDA_JNT_T_FN = None
+
+
+def _init_cuda_mgf():
+    global _CUDA_MGF_INIT, _CUDA_EVO_MGF_FN, _CUDA_JNT_Q_FN, _CUDA_JNT_T_FN
+    if _CUDA_MGF_INIT:
+        return
+    _CUDA_MGF_INIT = True
+    try:
+        import ctypes as _ct
+        from .dp import _CUDA_LIB as clib
+        if clib is not None and hasattr(clib, "parallax_cuda_evo_mgf"):
+            _L, _I, _D, _P = _ct.c_int64, _ct.c_int32, _ct.c_double, _ct.c_void_p
+            clib.parallax_cuda_evo_mgf.argtypes = [_L, _L, _L, _I] + [_P] * 11 + [_I] + [_P] * 8 + [_D, _D, _I] + [_P] * 5
+            clib.parallax_cuda_evo_mgf.restype = _I
+            clib.parallax_cuda_joint_mgf_query.argtypes = [_L, _I] + [_P] * 7 + [_I, _P, _I] + [_P] * 5 + [_D, _I] + [_P] * 5 + [_I, _P, _P]
+            clib.parallax_cuda_joint_mgf_query.restype = _I
+            clib.parallax_cuda_joint_mgf_tile.argtypes = [_L, _L, _I, _I] + [_P] * 12 + [_I, _P, _I] + [_P] * 9 + [_D] + [_P] * 8
+            clib.parallax_cuda_joint_mgf_tile.restype = _I
+            _CUDA_EVO_MGF_FN = clib.parallax_cuda_evo_mgf
+            _CUDA_JNT_Q_FN = clib.parallax_cuda_joint_mgf_query
+            _CUDA_JNT_T_FN = clib.parallax_cuda_joint_mgf_tile
+    except Exception:
+        pass
+
+
+def solve_yu_altschul_batch_cuda(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_gpu: dict, t_gpu: dict, rvq_cb, b62, aa_bg, lam0: float, is_protein: bool = False,
+) -> np.ndarray | None:
+    """Exact FP64 GPU two-sided RVQ-aware evo MGF (0 host mmap reads, <=250 MB VRAM tiled)."""
+    _init_cuda_mgf()
+    if _CUDA_EVO_MGF_FN is None or q_gpu is None or t_gpu is None:
+        return None
+    P = int(pair_q_idx.shape[0])
+    if P == 0:
+        return np.empty(0, dtype=np.float32)
+    import torch
+    dev = t_gpu["t_aa"].device
+    bg64 = np.ascontiguousarray(aa_bg, dtype=np.float64)
+    b62_f64 = np.ascontiguousarray(b62, dtype=np.float64)
+    lam_ref = float(_mgf_root_20x20_exact(bg64, bg64, b62_f64))
+    grid = np.ascontiguousarray(_LAM_GRID_EVO, dtype=np.float64)
+    G = len(grid)
+    has_rvq = ("t_rvq" in t_gpu) and (len(t_gpu["t_rvq"]) == len(t_gpu["t_aa"])) and (rvq_cb is not None) and (rvq_cb.shape[0] == 4)
+
+    # Precompute tiny L2-resident exp tables on CPU (~0.05 ms) and upload once (~450 KB)!
+    Eb = np.exp(np.minimum(25.0, grid[:, None, None] * b62_f64[None, :, :]))  # (G, 20_ta, 20_a)
+    bg_mgf = np.einsum("b,gba->ga", bg64, Eb)
+    with torch.cuda.device(dev):
+        torch.cuda.empty_cache()
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        Eb_d = torch.from_numpy(np.ascontiguousarray(Eb)).to(dev)
+        bg_mgf_d = torch.from_numpy(np.ascontiguousarray(bg_mgf)).to(dev)
+        aa_bg_d = torch.from_numpy(bg64).to(dev)
+        grid_d = torch.from_numpy(grid).to(dev)
+        if has_rvq:
+            rcb = np.asarray(rvq_cb, dtype=np.float64)
+            Er = [torch.from_numpy(np.ascontiguousarray(np.exp(grid[:, None, None] * rcb[c][None, :, :]))).to(dev) for c in range(4)]
+        else:
+            Er = [torch.empty(1, dtype=torch.float64, device=dev) for _ in range(4)]
+
+        uq_idx, uq_off, uq_len, inv_q64 = _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len)
+        UQ = len(uq_idx)
+        uq_idx_d = torch.from_numpy(uq_idx).to(dev)
+        uq_off_d = torch.from_numpy(uq_off).to(dev)
+        uq_len_d = torch.from_numpy(uq_len).to(dev)
+        PI_Q_d = torch.empty((UQ, 20), dtype=torch.float64, device=dev)
+        Q_OK_d = torch.empty(UQ, dtype=torch.uint8, device=dev)
+
+        uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+        UT_all = len(uniq_t)
+        UT_CHUNK = 16384
+        out = np.empty(P, dtype=np.float32)
+        if UT_all <= UT_CHUNK:
+            ut_d = torch.from_numpy(np.ascontiguousarray(uniq_t, dtype=np.int64)).to(dev)
+            iq_d = torch.from_numpy(inv_q64).to(dev)
+            it_d = torch.from_numpy(np.ascontiguousarray(inv_t, dtype=np.int64)).to(dev)
+            E_T_d = torch.empty((UT_all, G, 20), dtype=torch.float64, device=dev)
+            out_d = torch.empty(P, dtype=torch.float32, device=dev)
+            rc = _CUDA_EVO_MGF_FN(
+                P, UQ, UT_all, G, iq_d.data_ptr(), it_d.data_ptr(),
+                uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
+                q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(),
+                ut_d.data_ptr(), t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(),
+                t_gpu["t_rvq"].data_ptr() if has_rvq else 0, int(has_rvq),
+                Eb_d.data_ptr(), Er[0].data_ptr(), Er[1].data_ptr(), Er[2].data_ptr(), Er[3].data_ptr(),
+                bg_mgf_d.data_ptr(), aa_bg_d.data_ptr(), grid_d.data_ptr(),
+                float(lam_ref), float(lam0), int(bool(is_protein)),
+                PI_Q_d.data_ptr(), Q_OK_d.data_ptr(), E_T_d.data_ptr(), out_d.data_ptr(), stream,
+            )
+            if rc != 0:
+                raise RuntimeError(f"parallax_cuda_evo_mgf failed: {rc}")
+            out[:] = out_d.cpu().numpy()
+        else:
+            # Tile unique targets in chunks of 32,768 (~230 MB VRAM peak!)
+            bins = inv_t // UT_CHUNK
+            order = np.argsort(bins, kind="stable")
+            bs = bins[order]
+            bnds = np.r_[0, np.flatnonzero(bs[1:] != bs[:-1]) + 1, P]
+            for a0, b0 in zip(bnds[:-1], bnds[1:]):
+                tk = order[a0:b0]
+                bi = int(bs[a0])
+                t0 = bi * UT_CHUNK
+                t1 = min(UT_all, t0 + UT_CHUNK)
+                ut_d = torch.from_numpy(np.ascontiguousarray(uniq_t[t0:t1], dtype=np.int64)).to(dev)
+                iq_d = torch.from_numpy(np.ascontiguousarray(inv_q64[tk], dtype=np.int64)).to(dev)
+                it_d = torch.from_numpy(np.ascontiguousarray(inv_t[tk] - t0, dtype=np.int64)).to(dev)
+                E_T_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)
+                out_d = torch.empty(len(tk), dtype=torch.float32, device=dev)
+                rc = _CUDA_EVO_MGF_FN(
+                    len(tk), UQ, t1 - t0, G, iq_d.data_ptr(), it_d.data_ptr(),
+                    uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
+                    q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(),
+                    ut_d.data_ptr(), t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(),
+                    t_gpu["t_rvq"].data_ptr() if has_rvq else 0, int(has_rvq),
+                    Eb_d.data_ptr(), Er[0].data_ptr(), Er[1].data_ptr(), Er[2].data_ptr(), Er[3].data_ptr(),
+                    bg_mgf_d.data_ptr(), aa_bg_d.data_ptr(), grid_d.data_ptr(),
+                    float(lam_ref), float(lam0), int(bool(is_protein)),
+                    PI_Q_d.data_ptr(), Q_OK_d.data_ptr(), E_T_d.data_ptr(), out_d.data_ptr(), stream,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"parallax_cuda_evo_mgf tile failed: {rc}")
+                out[tk] = out_d.cpu().numpy()
+                del E_T_d, out_d
+        torch.cuda.empty_cache()
+    return out
+
+
+def solve_joint_product_mgf_ya_cuda(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_offsets_cpu, t_offsets_cpu,
+    q_gpu: dict, t_gpu: dict, rvq_cb, b62, m3di, aa_bg_f64, bg3_f64,
+    is_protein: bool = False, w_3di: float | None = None,
+) -> np.ndarray | None:
+    """Exact FP64 GPU two-sided joint Product-MGF + factored Newey-West Bartlett tau_3di."""
+    _init_cuda_mgf()
+    if _CUDA_JNT_Q_FN is None or _CUDA_JNT_T_FN is None or q_gpu is None or t_gpu is None:
+        return None
+    P = int(pair_q_idx.shape[0])
+    if P == 0:
+        return np.empty(0, dtype=np.float32)
+    import torch
+    dev = t_gpu["t_aa"].device
+    al = float(CALIBRATED_W_3DI_MAX if w_3di is None else w_3di)
+    om = 1.0 - al
+    bg64 = np.ascontiguousarray(aa_bg_f64, dtype=np.float64)
+    bg3 = np.ascontiguousarray(bg3_f64, dtype=np.float64)
+    b62_f64 = np.ascontiguousarray(b62, dtype=np.float64)
+    m3_f64 = np.ascontiguousarray(m3di, dtype=np.float64)
+    lam_ref = float(_product_mgf_root(bg64, bg64, b62_f64, bg3, bg3, m3_f64, al))
+    grid = np.ascontiguousarray(_LAM_GRID_JNT, dtype=np.float64)
+    G = len(grid)
+    has_prof = ("q_3di_prof" in q_gpu) and (len(q_gpu["q_3di_prof"]) == len(q_gpu["q_aa"]))
+    has_rvq = ("t_rvq" in t_gpu) and (len(t_gpu["t_rvq"]) == len(t_gpu["t_aa"])) and (rvq_cb is not None) and (rvq_cb.shape[0] == 4)
+    has_tb = ("t_bias" in t_gpu) and (len(t_gpu["t_bias"]) == len(t_gpu["t_3di"]))
+
+    Eb = np.exp(np.minimum(25.0, (om * grid)[:, None, None] * b62_f64[None, :, :]))
+    bg_aa = np.einsum("b,gba->ga", bg64, Eb)
+    Em3 = np.exp(np.minimum(25.0, (al * grid)[:, None, None] * m3_f64[None, :, :]))
+    bg_3 = np.einsum("b,gba->ga", bg3, Em3)
+    Eqprof = np.exp((al * grid)[:, None] * (np.arange(-128, 128, dtype=np.float64)[None, :] / PROF_3DI_SCALE))
+    Etb = np.exp(np.clip(-0.5 * (al * grid)[:, None] * (np.arange(256, dtype=np.float64)[None, :] * 0.02), -25.0, 25.0))
+
+    uq_idx, uq_off, uq_len, inv_q64 = _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len)
+    UQ = len(uq_idx)
+    step = 1 if is_protein else 3
+    q_nres = ((uq_len + step - 1) // step).astype(np.int32) if step > 1 else uq_len.astype(np.int32)
+    q_starts = (q_offsets_cpu[uq_idx] + uq_off).astype(np.int64)
+    uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+    UT_all = len(uniq_t)
+    t_lens_all = (t_offsets_cpu[uniq_t + 1] - t_offsets_cpu[uniq_t]).astype(np.int32)
+    max_n = int(min(int(q_nres.max()) if UQ else 1, int(t_lens_all.max()) if UT_all else 1))
+    kmax = max(1, int(4.0 * ((max(1, max_n) / 100.0) ** (2.0 / 9.0))))
+
+    with torch.cuda.device(dev):
+        torch.cuda.empty_cache()
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        Eb_d = torch.from_numpy(np.ascontiguousarray(Eb)).to(dev)
+        Em3_d = torch.from_numpy(np.ascontiguousarray(Em3)).to(dev)
+        Eqprof_d = torch.from_numpy(np.ascontiguousarray(Eqprof)).to(dev)
+        Etb_d = torch.from_numpy(np.ascontiguousarray(Etb)).to(dev)
+        bg_aa_d = torch.from_numpy(np.ascontiguousarray(bg_aa)).to(dev)
+        bg_3_d = torch.from_numpy(np.ascontiguousarray(bg_3)).to(dev)
+        aa_bg_d = torch.from_numpy(bg64).to(dev)
+        bg3_d = torch.from_numpy(bg3).to(dev)
+        grid_d = torch.from_numpy(grid).to(dev)
+        if has_rvq:
+            rcb = np.asarray(rvq_cb, dtype=np.float64)
+            Er = [torch.from_numpy(np.ascontiguousarray(np.exp((om * grid)[:, None, None] * rcb[c][None, :, :]))).to(dev) for c in range(4)]
+        else:
+            Er = [torch.empty(1, dtype=torch.float64, device=dev) for _ in range(4)]
+
+        uq_idx_d = torch.from_numpy(uq_idx).to(dev)
+        uq_off_d = torch.from_numpy(uq_off).to(dev)
+        uq_len_d = torch.from_numpy(uq_len).to(dev)
+        q_starts_d = torch.from_numpy(q_starts).to(dev)
+        q_nres_d = torch.from_numpy(q_nres).to(dev)
+        PI_Q_d = torch.empty((UQ, 20), dtype=torch.float64, device=dev)
+        E_Q3_d = torch.empty((UQ, G, 20), dtype=torch.float64, device=dev)
+        Q_OK_d = torch.empty(UQ, dtype=torch.uint8, device=dev)
+        RQ_d = torch.empty((UQ, kmax), dtype=torch.float64, device=dev)
+
+        rc = _CUDA_JNT_Q_FN(
+            UQ, G, uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
+            q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
+            q_gpu["q_3di_prof"].data_ptr() if has_prof else 0, int(has_prof),
+            q_gpu["q_bias"].data_ptr(), int(has_tb),
+            Eqprof_d.data_ptr(), Em3_d.data_ptr(), aa_bg_d.data_ptr(), bg_3_d.data_ptr(),
+            grid_d.data_ptr(), float(al), int(bool(is_protein)),
+            PI_Q_d.data_ptr(), E_Q3_d.data_ptr(), Q_OK_d.data_ptr(),
+            q_starts_d.data_ptr(), uq_len_d.data_ptr(), int(kmax), RQ_d.data_ptr(), stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"parallax_cuda_joint_mgf_query failed: {rc}")
+
+        UT_CHUNK = 8192
+        out = np.empty(P, dtype=np.float32)
+        bins = inv_t // UT_CHUNK
+        order = np.argsort(bins, kind="stable") if UT_all > UT_CHUNK else np.arange(P)
+        bs = bins[order] if UT_all > UT_CHUNK else np.zeros(P, dtype=np.int64)
+        bnds = np.r_[0, np.flatnonzero(bs[1:] != bs[:-1]) + 1, P] if UT_all > UT_CHUNK else np.array([0, P])
+        for a0, b0 in zip(bnds[:-1], bnds[1:]):
+            tk = order[a0:b0]
+            bi = int(bs[a0])
+            t0 = bi * UT_CHUNK
+            t1 = min(UT_all, t0 + UT_CHUNK)
+            ut_sub = uniq_t[t0:t1]
+            ut_d = torch.from_numpy(np.ascontiguousarray(ut_sub, dtype=np.int64)).to(dev)
+            ts_d = torch.from_numpy(np.ascontiguousarray(t_offsets_cpu[ut_sub], dtype=np.int64)).to(dev)
+            tl_d = torch.from_numpy(np.ascontiguousarray(t_lens_all[t0:t1], dtype=np.int32)).to(dev)
+            iq_d = torch.from_numpy(np.ascontiguousarray(inv_q64[tk], dtype=np.int64)).to(dev)
+            it_d = torch.from_numpy(np.ascontiguousarray(inv_t[tk] - t0, dtype=np.int64)).to(dev)
+            E_Ta_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)
+            P_T3_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)
+            RT_d = torch.empty((t1 - t0, kmax), dtype=torch.float64, device=dev)
+            tmp_y3_d = torch.empty(len(tk), dtype=torch.float32, device=dev)
+            out_d = torch.empty(len(tk), dtype=torch.float32, device=dev)
+            rc = _CUDA_JNT_T_FN(
+                len(tk), t1 - t0, G, int(kmax), iq_d.data_ptr(), it_d.data_ptr(),
+                PI_Q_d.data_ptr(), E_Q3_d.data_ptr(), Q_OK_d.data_ptr(),
+                q_nres_d.data_ptr(), RQ_d.data_ptr(),
+                ut_d.data_ptr(), t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(),
+                t_gpu["t_3di"].data_ptr(), t_gpu["t_rvq"].data_ptr() if has_rvq else 0, int(has_rvq),
+                t_gpu["t_bias"].data_ptr() if has_tb else 0, int(has_tb),
+                Eb_d.data_ptr(), Er[0].data_ptr(), Er[1].data_ptr(), Er[2].data_ptr(), Er[3].data_ptr(),
+                Etb_d.data_ptr(), bg_aa_d.data_ptr(), bg3_d.data_ptr(), grid_d.data_ptr(),
+                float(lam_ref),
+                E_Ta_d.data_ptr(), P_T3_d.data_ptr(), ts_d.data_ptr(), tl_d.data_ptr(),
+                RT_d.data_ptr(), tmp_y3_d.data_ptr(), out_d.data_ptr(), stream,
+            )
+            if rc != 0:
+                raise RuntimeError(f"parallax_cuda_joint_mgf_tile failed: {rc}")
+            out[tk] = out_d.cpu().numpy()
+            del E_Ta_d, P_T3_d, RT_d, tmp_y3_d, out_d
+        torch.cuda.empty_cache()
+    return out

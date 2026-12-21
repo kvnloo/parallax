@@ -126,7 +126,7 @@ def build_native(cxx: str = "auto", nvcc: str = "nvcc", cuda_arch: str = "auto")
         out_cu = pkg_dir / "libparallax_cuda.so"
         try:
             subprocess.run(
-                [nvcc_bin, "-O3", "-std=c++17", *(["-ccbin", str(cxx_bin)] if cxx_bin else []), f"-arch={arch}", "--shared", "-Xcompiler", "-fPIC", str(csrc / "fsw3_dual_cuda.cu"), "-o", str(out_cu)],
+                [nvcc_bin, "-O3", "--fmad=false", "-std=c++17", *(["-ccbin", str(cxx_bin)] if cxx_bin else []), f"-arch={arch}", "--shared", "-Xcompiler", "-fPIC", str(csrc / "fsw3_dual_cuda.cu"), "-o", str(out_cu)],
                 check=True,
             )
             print(f"Built {out_cu} (arch={arch})")
