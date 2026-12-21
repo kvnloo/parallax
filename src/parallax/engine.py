@@ -140,8 +140,50 @@ def _sha256_file(path: Path) -> str:
 
 
 def default_cache_dir() -> Path:
+    override = os.environ.get("PARALLAX_CACHE_DIR")
+    if override:
+        return Path(override).expanduser()
     base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return base / "parallax"
+
+
+_KNOWN_MODEL_FILES = (
+    "esm3di.pt",
+    "config.json",
+    "codebooks.npz",
+    "t5_config.json",
+    "alp_dual_v11.json",
+    "alp_dual_v12.json",
+    "LICENSE_PROSTT5.txt",
+)
+
+
+def _safe_extract_model_tar(tf: tarfile.TarFile, stage: Path) -> None:
+    """Safely extract model archive into `stage`, rejecting path traversal and links on all Python versions."""
+    stage_res = stage.resolve()
+    members = tf.getmembers()
+    for m in members:
+        name = m.name
+        if not name or "\x00" in name:
+            raise ValueError(f"Unsafe archive member name: {name!r}")
+        if name.startswith(("/", "\\")) or (len(name) >= 2 and name[1] == ":" and name[0].isalpha()):
+            raise ValueError(f"Absolute path rejected in model archive: {name!r}")
+        if m.issym() or m.islnk():
+            raise ValueError(f"Symlink/hardlink rejected in model archive: {name!r}")
+        if not (m.isfile() or m.isdir()):
+            raise ValueError(f"Unsupported special entry rejected in model archive: {name!r}")
+        norm_parts = [p for p in name.replace("\\", "/").split("/") if p and p != "."]
+        if any(p == ".." for p in norm_parts):
+            raise ValueError(f"Path traversal rejected in model archive: {name!r}")
+        dest = (stage_res / "/".join(norm_parts)).resolve() if norm_parts else stage_res
+        try:
+            dest.relative_to(stage_res)
+        except ValueError as exc:
+            raise ValueError(f"Archive member escapes staging directory: {name!r}") from exc
+    try:
+        tf.extractall(stage, filter="data")
+    except TypeError:
+        tf.extractall(stage)
 
 
 def resolve_model_dir(model_dir: str | Path | None = None, quiet: bool = False) -> Path:
@@ -150,6 +192,7 @@ def resolve_model_dir(model_dir: str | Path | None = None, quiet: bool = False) 
         if not (p / "esm3di.pt").exists():
             raise FileNotFoundError(f"Model weights not found at {p / 'esm3di.pt'}")
         return p
+
     def _stage_bundled_alp(mdir: Path) -> Path:
         dst = mdir / VERSIONED_ALP_FILENAME
         if not dst.exists() and _BUNDLED_ALP_PATH.is_file():
@@ -166,29 +209,85 @@ def resolve_model_dir(model_dir: str | Path | None = None, quiet: bool = False) 
     cache_model = default_cache_dir() / DEFAULT_MODEL_NAME
     if (cache_model / "esm3di.pt").exists():
         return _stage_bundled_alp(cache_model)
-    cache_model.parent.mkdir(parents=True, exist_ok=True)
-    tar_path = cache_model.parent / f"{DEFAULT_MODEL_NAME}.tar.gz"
-    if not quiet:
-        print(f"[parallax] Downloading pretrained MIT weights to {cache_model} ...", file=sys.stderr, flush=True)
-    urllib.request.urlretrieve(DEFAULT_MODEL_URL, tar_path)
-    if DEFAULT_MODEL_SHA256:
-        got = _sha256_file(tar_path)
-        if got != DEFAULT_MODEL_SHA256:
-            tar_path.unlink(missing_ok=True)
-            raise RuntimeError(f"SHA-256 mismatch for downloaded model archive: expected {DEFAULT_MODEL_SHA256}, got {got}")
-    with tarfile.open(tar_path, "r:gz") as tf:
-        try:
-            tf.extractall(cache_model.parent, filter="data")
-        except TypeError:
-            tf.extractall(cache_model.parent)
-    tar_path.unlink(missing_ok=True)
-    if (cache_model / "esm3di.pt").exists():
-        return _stage_bundled_alp(cache_model)
-    for sub in cache_model.parent.iterdir():
-        if sub.is_dir() and (sub / "esm3di.pt").exists():
-            return _stage_bundled_alp(sub)
-    raise FileNotFoundError(f"Extracted archive did not contain esm3di.pt under {cache_model.parent}")
 
+    # Recover prior 0.11.0-0.12.0 loose extraction in cache_model.parent without re-downloading ~1.13 GiB.
+    # Small files move first and esm3di.pt (the completion marker) moves last, so readers never see
+    # a half-filled model directory, an interrupted migration resumes on the next call, and concurrent
+    # processes converge cleanly (each rename is atomic; a file moved by a peer is skipped).
+    parent = cache_model.parent
+    loose_small = ("config.json", "codebooks.npz", "t5_config.json")
+    if (parent / "esm3di.pt").is_file() and all(
+        (parent / fn).is_file() or (cache_model / fn).is_file() for fn in loose_small
+    ):
+        try:
+            cache_model.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            if all((parent / fn).is_file() for fn in loose_small):
+                return _stage_bundled_alp(parent)
+            raise
+        try:
+            for fn in [f for f in _KNOWN_MODEL_FILES if f != "esm3di.pt"] + ["esm3di.pt"]:
+                if not (cache_model / fn).exists():
+                    try:
+                        os.replace(parent / fn, cache_model / fn)
+                    except FileNotFoundError:
+                        pass
+        except OSError:
+            if all((parent / fn).is_file() for fn in ("esm3di.pt",) + loose_small):
+                return _stage_bundled_alp(parent)
+    if (cache_model / "esm3di.pt").is_file():
+        return _stage_bundled_alp(cache_model)
+
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tar_name = tempfile.mkstemp(prefix=f".{DEFAULT_MODEL_NAME}.", suffix=".tar.gz", dir=parent)
+    os.close(fd)
+    tar_path = Path(tar_name)
+    stage: Path | None = None
+    try:
+        if not quiet:
+            print(f"[parallax] Downloading pretrained MIT weights to {cache_model} ...", file=sys.stderr, flush=True)
+        urllib.request.urlretrieve(DEFAULT_MODEL_URL, tar_path)
+        if DEFAULT_MODEL_SHA256:
+            got = _sha256_file(tar_path)
+            if got != DEFAULT_MODEL_SHA256:
+                raise RuntimeError(f"SHA-256 mismatch for downloaded model archive: expected {DEFAULT_MODEL_SHA256}, got {got}")
+        stage = Path(tempfile.mkdtemp(prefix=f".{DEFAULT_MODEL_NAME}.tmp.", dir=parent))
+        with tarfile.open(tar_path, "r:gz") as tf:
+            _safe_extract_model_tar(tf, stage)
+
+        # Detect model root inside stage: flat archive (stage/esm3di.pt) OR single nested subdir (stage/<sub>/esm3di.pt)
+        src_root: Path | None = None
+        if (stage / "esm3di.pt").is_file():
+            src_root = stage
+        else:
+            for sub in sorted(stage.iterdir()):
+                if sub.is_dir() and (sub / "esm3di.pt").is_file():
+                    src_root = sub
+                    break
+        if src_root is None:
+            raise FileNotFoundError(f"Extracted archive did not contain esm3di.pt under {stage}")
+
+        try:
+            os.replace(src_root, cache_model)
+        except OSError:
+            if not (cache_model / "esm3di.pt").is_file():
+                # cache_model already exists non-empty without weights: populate in place, weights last.
+                cache_model.mkdir(parents=True, exist_ok=True)
+                names = sorted(p.name for p in src_root.iterdir() if p.is_file())
+                for fn in [n for n in names if n != "esm3di.pt"] + ["esm3di.pt"]:
+                    if (src_root / fn).is_file():
+                        try:
+                            os.replace(src_root / fn, cache_model / fn)
+                        except FileNotFoundError:
+                            pass
+    finally:
+        tar_path.unlink(missing_ok=True)
+        if stage is not None and stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+
+    if (cache_model / "esm3di.pt").is_file():
+        return _stage_bundled_alp(cache_model)
+    raise FileNotFoundError(f"Extracted archive did not contain esm3di.pt under {cache_model}")
 
 def _open_text_in(path: str | Path):
     if str(path) == "-":

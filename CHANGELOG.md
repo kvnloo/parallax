@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.1] - 2026-12-21
+
+### Fixed
+- **Fresh-cache automatic model download (`resolve_model_dir`):** Fixed a `FileNotFoundError` when `parallax` auto-downloaded the flat-layout `parallax_prostt5_v11.tar.gz` archive into an empty cache directory without `PARALLAX_MODEL_DIR`. Extraction now stages into a per-PID temporary directory with explicit path-traversal and link rejection (including Python 3.10/3.11), detects both flat and nested archive layouts, atomically promotes into `<cache>/parallax_prostt5_v11/`, cleans up temporary archives on any error or SHA-256 mismatch, and transparently recovers loose model files left in `<cache>/` by prior `0.11.0`–`0.12.0` downloads without re-downloading `1.13 GiB`.
+- **Optional `PARALLAX_CACHE_DIR` override:** `default_cache_dir()` now honors `PARALLAX_CACHE_DIR` when set (falling back to `$XDG_CACHE_HOME/parallax` or `~/.cache/parallax`).
+- **Scoring & runtime unchanged:** Zero changes to alignment kernels, calibration (`alp_dual_v12.json`), `.pxdb` format (`scoring_version = 11`), or `NATIVE_ABI_VERSION = 13`.
+
 ## [0.12.0] - 2026-12-21
 
 ### Accuracy, Viral-Fossil Recall Recovery & Calibration-Anchored RVQ Shrinkage
