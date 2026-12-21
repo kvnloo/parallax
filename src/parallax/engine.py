@@ -45,7 +45,7 @@ from .tables import (
     protein_to_aa_idx, get_codon_table,
 )
 from .quantize import (
-    encode_rvq_4x16, fit_pq60, encode_pq60, pq60_topk_cosine, pq60_topk_windows_cosine, PQ_M, pq_m_for_dim,
+    encode_rvq_4x16, fit_pq60, encode_pq60, pq60_topk_cosine, pq60_topk_windows_cosine, pq_m_for_dim,
 )
 from .esm3di import FastESM3DiRunner
 from .prefilter import (
@@ -193,7 +193,7 @@ def _open_text_in(path: str | Path):
     if str(path) == "-":
         return sys.stdin, False
     p = Path(path)
-    if p.suffix == ".gz":
+    if p.suffix.lower() == ".gz":
         return gzip.open(p, "rt"), True
     return open(p, "rt"), True
 
@@ -203,7 +203,7 @@ def _open_text_out(path: str | Path):
         return sys.stdout, False
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    if p.suffix == ".gz":
+    if p.suffix.lower() == ".gz":
         return gzip.open(p, "wt"), True
     return open(p, "wt"), True
 
@@ -869,10 +869,11 @@ def index(
             np.save(t_emb_mean_p, t_emb_mean)
         t_emb_c = t_emb_raw - t_emb_mean[None, :]
         t_emb_c /= np.maximum(1e-8, np.linalg.norm(t_emb_c, axis=1, keepdims=True))
+        pq_m = pq_m_for_dim(models.runner.hidden_size)
         if pq_centroids is None:
-            pq_centroids = fit_pq60(t_emb_c, device=models.device, canon_order=canon_ord) if len(t_emb_c) > 0 else np.zeros((PQ_M, 256, models.runner.hidden_size // PQ_M), dtype=np.float32)
+            pq_centroids = fit_pq60(t_emb_c, device=models.device, canon_order=canon_ord) if len(t_emb_c) > 0 else np.zeros((pq_m, 256, models.runner.hidden_size // pq_m), dtype=np.float32)
             np.save(pq_cb_p, pq_centroids)
-        t_pq = encode_pq60(t_emb_c, pq_centroids, device=models.device) if len(t_emb_c) > 0 else np.empty((0, PQ_M), dtype=np.uint8)
+        t_pq = encode_pq60(t_emb_c, pq_centroids, device=models.device) if len(t_emb_c) > 0 else np.empty((0, int(pq_centroids.shape[0])), dtype=np.uint8)
 
         np.save(bdir / "t_offsets.npy", t_offsets)
         np.save(bdir / "t_aa.npy", t_aa)
@@ -923,7 +924,7 @@ def index(
         "n_blocks": block_id,
         "total_targets": total_targets,
         "total_aa": total_aa,
-        "pq_m": PQ_M,
+        "pq_m": int(pq_centroids.shape[0]) if pq_centroids is not None else pq_m_for_dim(models.runner.hidden_size),
         "block_aa_limit": int(block_aa_limit),
         "model_sha256": models.model_sha256,
     }
