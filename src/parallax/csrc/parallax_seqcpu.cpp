@@ -1,4 +1,4 @@
-// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v3)
+// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v4)
 // - Portable across Linux x86_64 (runtime CPUID AVX2 dispatch, zero global -mavx2!),
 //   Linux aarch64, and macOS Apple Silicon (exact bit-identical scalar fallback).
 // - Zero heuristics, exact NCBI BLOSUM62 half-bit arithmetic, deterministic tie-breaking.
@@ -102,7 +102,7 @@ static inline int ungapped_xdrop(
     const u8* t_seq, int t_len, int tp, int span, int xdrop
 ) {
     int step = q_stride;
-    if (qp + span * step > q_len || tp + span > t_len) return 0;
+    if (span <= 0 || qp < 0 || tp < 0 || qp + (span - 1) * step >= q_len || tp + span > t_len) return 0;
     int best_span = 0, cur = 0, core_sum = 0;
     for (int d = 0; d < span; ++d) {
         u8 qa = q_seq[qp + d * step];
@@ -158,7 +158,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 3; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 4; }
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
@@ -1179,7 +1179,7 @@ extern "C" void fast_cpu_sw_b62_banded_traceback(
 // =============================================================================
 static inline i32 sw_b62_scalar_one(
     const u8* q, int Lq, int q_stride, const u8* t, int Lt, bool rev_t,
-    int go, int ge, int fs, int stop_pen
+    int go, int ge, int fs, int stop_pen, int stop_score = 0
 ) {
     if (Lq <= 0 || Lt <= 0) return 0;
     const int NEG = -1000000;
@@ -1212,7 +1212,10 @@ static inline i32 sw_b62_scalar_one(
             if (f_val > h) h = f_val;
             if (h < 0) h = 0;
             Hc[j] = h;
-            if (h > best) best = h;
+            if (h > best) {
+                best = h;
+                if (stop_score > 0 && best >= stop_score) return stop_score;
+            }
             i32 eo = h - go, ee = E - ge;
             E = (eo > ee) ? eo : ee;
             prev_h_step = Hm_step ? Hm_step[j] : 0;
@@ -1234,7 +1237,7 @@ static inline __m256i shift_left_1_epi16_avx2(__m256i x, i16 fill0) {
 __attribute__((target("avx2")))
 static i32 sw_b62_striped_avx2_one(
     const u8* q, int Lq, int q_stride, const u8* t, int Lt, bool rev_t,
-    int go, int ge, int fs, int stop_pen
+    int go, int ge, int fs, int stop_pen, int stop_score = 0
 ) {
     if (Lq <= 0 || Lt <= 0) return 0;
     const int step = q_stride;
@@ -1268,6 +1271,8 @@ static i32 sw_b62_striped_avx2_one(
     std::vector<i16> H_ring((size_t)5 * (size_t)stride16, 0);
     std::vector<i16> F_ring((size_t)5 * (size_t)stride16, NEG16);
     __m256i v_best = v_zero;
+    const bool has_stop = (stop_score > 0 && stop_score < 28000);
+    const __m256i v_stop_m1 = has_stop ? _mm256_set1_epi16((i16)(stop_score - 1)) : v_zero;
 
     for (int i = 0; i < Lq; ++i) {
         u8 qa = q[i];
@@ -1326,15 +1331,49 @@ static i32 sw_b62_striped_avx2_one(
             if (!carry) break;
             v_E = shift_left_1_epi16_avx2(v_E, NEG16);
         }
+        if (has_stop && _mm256_movemask_epi8(_mm256_cmpgt_epi16(v_best, v_stop_m1)) != 0) {
+            return stop_score;
+        }
     }
 
     i16 b16[16];
     _mm256_storeu_si256((__m256i*)b16, v_best);
     i32 best = 0;
     for (int l = 0; l < 16; ++l) if (b16[l] > best) best = b16[l];
-    return (best >= 28000) ? sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t, go, ge, fs, stop_pen) : best;
+    return (best >= 28000) ? sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t, go, ge, fs, stop_pen, stop_score) : best;
 }
 #endif
+
+static void sw_b62_batch_impl(
+    i64 P, const i32* pair_q, const i32* pair_t,
+    const i32* pair_q_off, const i32* pair_q_len,
+    const i64* q_offsets, const u8* q_aa_flat, int q_stride,
+    const i64* t_offsets, const u8* t_aa_flat, int rev_t,
+    int go, int ge, int fs, int stop_pen, int force_scalar,
+    const i32* stop_scores, float* out_nats
+) {
+    if (P <= 0) return;
+    constexpr float HALFBIT_TO_NAT = 0.34657359027997264f;
+    const bool use_avx2 = (force_scalar == 0) && cpu_supports_avx2_runtime();
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (i64 k = 0; k < P; ++k) {
+        i32 qi = pair_q[k], ti = pair_t[k];
+        const u8* q = q_aa_flat + q_offsets[qi] + pair_q_off[k];
+        int Lq = (int)pair_q_len[k];
+        const u8* t = t_aa_flat + t_offsets[ti];
+        int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
+        const int stop_sc = stop_scores ? (int)stop_scores[k] : 0;
+        i32 sc = 0;
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+        if (use_avx2) sc = sw_b62_striped_avx2_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen, stop_sc);
+        else          sc = sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen, stop_sc);
+#else
+        (void)use_avx2;
+        sc = sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen, stop_sc);
+#endif
+        out_nats[k] = (float)sc * HALFBIT_TO_NAT;
+    }
+}
 
 extern "C" void fast_cpu_sw_b62_batch(
     i64 P, const i32* pair_q, const i32* pair_t,
@@ -1344,26 +1383,26 @@ extern "C" void fast_cpu_sw_b62_batch(
     int go, int ge, int fs, int stop_pen, int force_scalar,
     float* out_nats
 ) {
-    if (P <= 0) return;
-    constexpr float HALFBIT_TO_NAT = 0.34657359027997264f;
-    const bool use_avx2 = (force_scalar == 0) && cpu_supports_avx2_runtime();
-    #pragma omp parallel for schedule(dynamic, 16)
-    for (i64 k = 0; k < P; ++k) {
-        i32 qi = pair_q[k], ti = pair_t[k];
-        const u8* q = q_aa_flat + q_offsets[qi] + pair_q_off[k];
-        int Lq = (int)pair_q_len[k];
-        const u8* t = t_aa_flat + t_offsets[ti];
-        int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
-        i32 sc = 0;
-#if defined(PARALLAX_X86_RUNTIME_AVX2)
-        if (use_avx2) sc = sw_b62_striped_avx2_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen);
-        else          sc = sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen);
-#else
-        (void)use_avx2;
-        sc = sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen);
-#endif
-        out_nats[k] = (float)sc * HALFBIT_TO_NAT;
-    }
+    sw_b62_batch_impl(
+        P, pair_q, pair_t, pair_q_off, pair_q_len,
+        q_offsets, q_aa_flat, q_stride, t_offsets, t_aa_flat, rev_t,
+        go, ge, fs, stop_pen, force_scalar, nullptr, out_nats
+    );
+}
+
+extern "C" void fast_cpu_sw_b62_batch_stop(
+    i64 P, const i32* pair_q, const i32* pair_t,
+    const i32* pair_q_off, const i32* pair_q_len,
+    const i64* q_offsets, const u8* q_aa_flat, int q_stride,
+    const i64* t_offsets, const u8* t_aa_flat, int rev_t,
+    int go, int ge, int fs, int stop_pen, int force_scalar,
+    const i32* stop_scores, float* out_nats
+) {
+    sw_b62_batch_impl(
+        P, pair_q, pair_t, pair_q_off, pair_q_len,
+        q_offsets, q_aa_flat, q_stride, t_offsets, t_aa_flat, rev_t,
+        go, ge, fs, stop_pen, force_scalar, stop_scores, out_nats
+    );
 }
 
 

@@ -4,6 +4,7 @@ runtime AVX2-vs-scalar bit parity, invariance, no silent downgrade, and safe std
 from __future__ import annotations
 
 import http.server
+import ctypes
 import io
 import json
 import os
@@ -709,7 +710,7 @@ def test_v0140_seqcpu_abi_v3_mgf_parity_and_unrelated_blocks_guard(tmp_path):
     from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == 3
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 4
 
     # 1. Pure-BLOSUM62 20-AA MGF exact parity vs host_arrays::evo_mgf_two_sided_cpp!
     ha = fc._load_host_arrays_lib()
@@ -808,3 +809,260 @@ def test_v0140_avx2_vs_scalar_banded_dp_and_traceback_parity():
             assert np.array_equal(tb_avx, tb_sc), f"TB AVX2 vs scalar mismatch (q_stride={q_stride})"
     finally:
         lib.fast_cpu_set_force_scalar(0)
+
+def _aa_to_dna_encoder():
+    from parallax.tables import get_codon_table
+    alpha = "ACDEFGHIKLMNPQRSTVWY"
+    clut = get_codon_table(1)
+    a2c = {
+        alpha[int(clut[ci])]: "ACGT"[(ci >> 4) & 3] + "ACGT"[(ci >> 2) & 3] + "ACGT"[ci & 3]
+        for ci in range(64) if int(clut[ci]) < 20
+    }
+    return alpha, lambda p: "".join(a2c[c] for c in p)
+
+
+def test_fast_xdrop_terminal_3prime_blastx_codon_bounds(tmp_path):
+    """Exact 11-AA (33-34 nt) reads must hit blastx --fast without dropping terminal 3' seeds."""
+    from parallax import fast_cpu as fc
+
+    _, to_dna = _aa_to_dna_encoder()
+    pep11 = "WYFCHMWYFCH"
+    dna33 = to_dna(pep11)
+    t11 = tmp_path / "t11.faa"; t11.write_text(f">t11\n{pep11}\n")
+    db11 = tmp_path / "db11.pxdb"; fc.makedb_aa_only(t11, db11, quiet=True)
+    q11 = tmp_path / "q11.fna"; q11.write_text(f">q33\n{dna33}\n>q34\n{dna33}A\n>q35\n{dna33}AA\n")
+    o11 = tmp_path / "o11.tsv"
+    fc.fast_search(q11, db11, out_tsv=o11, mode="blastx", evalue=10.0, quiet=True)
+    assert {l.split("\t")[0] for l in o11.read_text().splitlines()} == {"q33", "q34", "q35"}
+
+
+def test_fast_layer3_post_dedup_and_bounded_multiwindow_reverse_dp(tmp_path, monkeypatch):
+    """Post-Layer-3 dedup recovers true coding hits while branch-and-bound bounds multi-window Layer-3 work."""
+    from parallax import fast_cpu as fc
+
+    alpha, to_dna = _aa_to_dna_encoder()
+    rng = np.random.default_rng(7)
+    half_pal = "WYFCHMKDPRNQLVG" * 3
+    pal_dom = half_pal + half_pal[::-1]
+    real_dom = "".join(alpha[i] for i in rng.integers(0, 20, size=60))
+    t_dual = tmp_path / "t_dual.faa"
+    decoys = "".join(f">d{i}\n" + "".join(alpha[x] for x in rng.integers(0, 20, size=200)) + "\n" for i in range(40))
+    t_dual.write_text(f">target_dual\n{pal_dom}AAAA{real_dom}\n" + decoys)
+    db_dual = tmp_path / "db_dual.pxdb"; fc.makedb_aa_only(t_dual, db_dual, quiet=True)
+    dna_real_rc = to_dna(real_dom).encode().translate(fc._RC_TRANS)[::-1].decode()
+    q_dual = tmp_path / "q_dual.fna"
+    q_dual.write_text(f">q_comb\n{to_dna(pal_dom)}{'ATG' * 10}{dna_real_rc}\n")
+    o_dual = tmp_path / "o_dual.tsv"
+    fc.fast_search(q_dual, db_dual, out_tsv=o_dual, mode="blastx", evalue=1e-3, quiet=True)
+    rows_dual = [l.split("\t") for l in o_dual.read_text().splitlines() if l.strip()]
+    assert len(rows_dual) == 1 and rows_dual[0][1] == "target_dual" and int(rows_dual[0][6]) > int(rows_dual[0][7])
+
+    # Multi-window contig (blastx, tblastn, tblastx): 1 strong 120-AA hit + 9 weaker 60-AA domain hits across a
+    # ~40 kb contig produce many Layer-2 surviving windows for one (q, t), yet exact branch-and-bound prunes the
+    # weaker windows after Wave 0 (1 Layer-3 pair for blastx/tblastn; 1 per subject frame for tblastx).
+    strong_dom = "".join(alpha[i] for i in rng.integers(0, 20, size=120))
+    weak_dom = strong_dom[:60]
+    t_mw = tmp_path / "t_mw.faa"; t_mw.write_text(f">t_mw\n{strong_dom}\n" + decoys)
+    db_mw = tmp_path / "db_mw.pxdb"; fc.makedb_aa_only(t_mw, db_mw, quiet=True)
+    bases = np.array(list("ACGT"))
+    spacer = "".join(bases[rng.integers(0, 4, size=3500)])
+    q_mw = tmp_path / "q_mw.fna"
+    q_mw.write_text(">contig\n" + to_dna(strong_dom) + spacer + (to_dna(weak_dom) + spacer) * 9 + "\n")
+    lib = fc._load_seqcpu_lib()
+    l3_pairs = [0]
+    real_sw = lib.fast_cpu_sw_b62_batch_stop
+    def count_sw(*args):
+        l3_pairs[0] += int(args[0])
+        return real_sw(*args)
+    monkeypatch.setattr(lib, "fast_cpu_sw_b62_batch_stop", count_sw)
+    o_mw = tmp_path / "o_mw.tsv"
+    fc.fast_search(q_mw, db_mw, out_tsv=o_mw, mode="blastx", evalue=1e-3, quiet=True)
+    assert len(o_mw.read_text().splitlines()) == 1
+    assert l3_pairs[0] == 1, f"Expected blastx branch-and-bound to prune extra windows to 1 Layer-3 call, got {l3_pairs[0]}"
+
+    l3_pairs[0] = 0
+    q_prot = tmp_path / "q_prot.faa"; q_prot.write_text(f">qp\n{strong_dom}\n")
+    o_tn = tmp_path / "o_tn.tsv"
+    fc.fast_tblastn(q_prot, q_mw, out_tsv=o_tn, evalue=1e-3, quiet=True)
+    assert len(o_tn.read_text().splitlines()) == 1
+    assert l3_pairs[0] == 1, f"Expected tblastn multi-window Layer-3 pairs == 1, got {l3_pairs[0]}"
+
+    l3_pairs[0] = 0
+    q_short = tmp_path / "q_short.fna"; q_short.write_text(f">qs\n{to_dna(strong_dom)}\n")
+    o_tx = tmp_path / "o_tx.tsv"
+    fc.fast_tblastx(q_mw, q_short, out_tsv=o_tx, evalue=1e-3, quiet=True)
+    assert len(o_tx.read_text().splitlines()) == 1
+    assert l3_pairs[0] <= 6, f"Expected tblastx multi-window Layer-3 pairs <= 6 (1/frame), got {l3_pairs[0]}"
+
+
+def test_fast_evalue_zero_underflow_parity(tmp_path):
+    """Exact E=0.0 underflow parity for ex > 700 across blastp & blastx --fast."""
+    from parallax import fast_cpu as fc
+
+    alpha, to_dna = _aa_to_dna_encoder()
+    rng = np.random.default_rng(7)
+    long_p = "".join(alpha[i] for i in rng.integers(0, 20, size=800))
+    t_long = tmp_path / "t_long.faa"; t_long.write_text(f">p800\n{long_p}\n")
+    db_long = tmp_path / "db_long.pxdb"; fc.makedb_aa_only(t_long, db_long, quiet=True)
+    qp = tmp_path / "qp.faa"; qp.write_text(f">qp\n{long_p}\n")
+    qx = tmp_path / "qx.fna"; qx.write_text(f">qx\n{to_dna(long_p[:550])}\n")
+    for mode, qf in (("blastp", qp), ("blastx", qx)):
+        o10, o0 = tmp_path / f"{mode}10.tsv", tmp_path / f"{mode}0.tsv"
+        fc.fast_search(qf, db_long, out_tsv=o10, mode=mode, evalue=10.0, quiet=True)
+        fc.fast_search(qf, db_long, out_tsv=o0, mode=mode, evalue=0.0, quiet=True)
+        r10, r0 = o10.read_text().splitlines(), o0.read_text().splitlines()
+        assert len(r10) == 1 and float(r10[0].split("\t")[10]) == 0.0 and r0 == r10
+
+
+def test_download_db_force_replacement_rollback_and_cleanup(tmp_path, monkeypatch):
+    """download_db(force=True) cleans old_dir on success, rolls back on failure, and removes old_dir if final_dir exists."""
+    from parallax import _download_db as ddb
+
+    arc = tmp_path / "good.tar.gz"
+    with tarfile.open(arc, "w:gz") as tf:
+        b = (json.dumps({"total_targets": 99}) + "\n").encode()
+        ti = tarfile.TarInfo("swissprot_2026_04_aa_only.pxdb/manifest.json")
+        ti.size = len(b); tf.addfile(ti, io.BytesIO(b))
+    sha = ddb.sha256_file(arc)
+
+    # 1. Clean force=True replacement leaves no .*.old.* residue
+    root_ok = tmp_path / "dl_ok"; root_ok.mkdir()
+    ex_ok = root_ok / "swissprot_2026_04_aa_only.pxdb"; ex_ok.mkdir()
+    (ex_ok / "manifest.json").write_text(json.dumps({"total_targets": 42}) + "\n")
+    ddb.download_db("swissprot", dest_dir=root_ok, fast=True, url_override=arc.as_uri(), sha256_override=sha, force=True, quiet=True)
+    assert json.loads((ex_ok / "manifest.json").read_text()) == {"total_targets": 99}
+    assert not list(root_ok.glob(".*.old.*"))
+
+    # 2. Failed promote without concurrent final_dir restores existing working .pxdb
+    root_rb = tmp_path / "dl_rb"; root_rb.mkdir()
+    ex_rb = root_rb / "swissprot_2026_04_aa_only.pxdb"; ex_rb.mkdir()
+    (ex_rb / "manifest.json").write_text(json.dumps({"total_targets": 42}) + "\n")
+    real_replace = os.replace
+    def fail_promote(src, dst):
+        if Path(dst) == ex_rb and ".old." not in Path(src).name:
+            raise OSError("simulated promote failure")
+        return real_replace(src, dst)
+    monkeypatch.setattr(os, "replace", fail_promote)
+    with pytest.raises(OSError, match="simulated promote failure"):
+        ddb.download_db("swissprot", dest_dir=root_rb, fast=True, url_override=arc.as_uri(), sha256_override=sha, force=True, quiet=True)
+    assert json.loads((ex_rb / "manifest.json").read_text()) == {"total_targets": 42}
+    assert not list(root_rb.glob(".*.old.*"))
+
+    # 3. Failed promote when final_dir already exists (concurrent writer) cleans up old_dir without orphaning
+    root_cc = tmp_path / "dl_cc"; root_cc.mkdir()
+    ex_cc = root_cc / "swissprot_2026_04_aa_only.pxdb"; ex_cc.mkdir()
+    (ex_cc / "manifest.json").write_text(json.dumps({"total_targets": 42}) + "\n")
+    def fail_with_concurrent_final(src, dst):
+        if Path(dst) == ex_cc and ".old." not in Path(src).name:
+            ex_cc.mkdir(exist_ok=True)
+            (ex_cc / "manifest.json").write_text(json.dumps({"total_targets": 77}) + "\n")
+            raise OSError("simulated concurrent promote failure")
+        return real_replace(src, dst)
+    monkeypatch.setattr(os, "replace", fail_with_concurrent_final)
+    with pytest.raises(OSError, match="simulated concurrent promote failure"):
+        ddb.download_db("swissprot", dest_dir=root_cc, fast=True, url_override=arc.as_uri(), sha256_override=sha, force=True, quiet=True)
+    assert json.loads((ex_cc / "manifest.json").read_text()) == {"total_targets": 77}
+    assert not list(root_cc.glob(".*.old.*"))
+
+
+def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_path, monkeypatch):
+    """Verify active best_qt pruning when candidate #1 passes Layer 3 and candidate #2 beats it, plus stop_score AVX2/scalar parity."""
+    from parallax import fast_cpu as fc
+
+    lib = fc._load_seqcpu_lib()
+    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 4
+
+    # 1. AVX2 vs scalar bit-exactness with tight, exact, loose, and disabled (0) stop_scores
+    rng = np.random.default_rng(202612)
+    for q_stride in (1, 3):
+        for rev_t in (0, 1):
+            Nq, Nt = 20, 20
+            qls = rng.integers(15, 90, size=Nq); tls = rng.integers(15, 70, size=Nt)
+            qo = np.zeros(Nq + 1, dtype=np.int64); qo[1:] = np.cumsum(qls)
+            to = np.zeros(Nt + 1, dtype=np.int64); to[1:] = np.cumsum(tls)
+            qa = rng.integers(0, 20, size=int(qo[-1]), dtype=np.uint8)
+            ta = rng.integers(0, 20, size=int(to[-1]), dtype=np.uint8)
+            for k in range(min(Nq, Nt)):
+                qseg = qa[qo[k]:qo[k + 1]:q_stride]
+                n_cp = min(len(qseg), int(tls[k]))
+                ta[to[k]:to[k] + n_cp] = qseg[:n_cp]
+            pq = np.repeat(np.arange(Nq, dtype=np.int32), Nt)
+            pt = np.tile(np.arange(Nt, dtype=np.int32), Nq)
+            po = np.zeros(len(pq), dtype=np.int32)
+            pl = (qo[pq + 1] - qo[pq]).astype(np.int32)
+            full_sc = np.empty(len(pq), dtype=np.float32)
+            lib.fast_cpu_sw_b62_batch(len(pq), fc._ptr(pq), fc._ptr(pt), fc._ptr(po), fc._ptr(pl), fc._ptr(qo), fc._ptr(qa), q_stride, fc._ptr(to), fc._ptr(ta), rev_t, fc.FAST_GO, fc.FAST_GE, fc.FAST_FS, fc.FAST_STOP_PEN, 0, fc._ptr(full_sc))
+            true_hb = np.rint(full_sc.astype(np.float64) / fc.HALFBIT_TO_NAT).astype(np.int32)
+            stops = np.zeros(len(pq), dtype=np.int32)
+            for idx_k in range(len(pq)):
+                m = idx_k % 4
+                if m == 1:
+                    stops[idx_k] = max(1, int(true_hb[idx_k]) // 2)
+                elif m == 2:
+                    stops[idx_k] = max(1, int(true_hb[idx_k]))
+                elif m == 3:
+                    stops[idx_k] = int(true_hb[idx_k]) + 15
+            oa = np.empty(len(pq), dtype=np.float32); os_ = np.empty(len(pq), dtype=np.float32)
+            lib.fast_cpu_sw_b62_batch_stop(len(pq), fc._ptr(pq), fc._ptr(pt), fc._ptr(po), fc._ptr(pl), fc._ptr(qo), fc._ptr(qa), q_stride, fc._ptr(to), fc._ptr(ta), rev_t, fc.FAST_GO, fc.FAST_GE, fc.FAST_FS, fc.FAST_STOP_PEN, 0, fc._ptr(stops), fc._ptr(oa))
+            lib.fast_cpu_sw_b62_batch_stop(len(pq), fc._ptr(pq), fc._ptr(pt), fc._ptr(po), fc._ptr(pl), fc._ptr(qo), fc._ptr(qa), q_stride, fc._ptr(to), fc._ptr(ta), rev_t, fc.FAST_GO, fc.FAST_GE, fc.FAST_FS, fc.FAST_STOP_PEN, 1, fc._ptr(stops), fc._ptr(os_))
+            assert int(np.sum(oa != os_)) == 0
+            exp_hb = np.where((stops > 0) & (true_hb >= stops), stops, true_hb)
+            exp_nat = exp_hb.astype(np.float32) * np.float32(0.34657359027997264)
+            assert int(np.sum(oa != exp_nat)) == 0
+
+    # 2. First candidate PASSES Layer 3 (partial palindrome penalty), second candidate beats it (clean coding homolog)
+    alpha, to_dna = _aa_to_dna_encoder()
+    rng2 = np.random.default_rng(1337)
+    clean_core = "".join(alpha[i] for i in rng2.integers(0, 20, size=60))
+    pal_half = "".join(alpha[i] for i in rng2.integers(0, 20, size=20))
+    pal_block = pal_half + pal_half[::-1]  # 40 aa palindrome -> strong reverse-SW penalty
+    target_prot = pal_block + clean_core
+    tf = tmp_path / "t_beat.faa"; tf.write_text(f">t_beat\n{target_prot}\n")
+    db = tmp_path / "db_beat.pxdb"; fc.makedb_aa_only(tf, db, quiet=True)
+
+    bases = np.array(list("ACGT"))
+    pad_dna = "".join(bases[rng2.integers(0, 4, size=14_000)])
+    w1_aa = pal_block + clean_core[:35]   # 75 aa contiguous -> highest L2 (Wave 0), penalized by pal_block, still passes L3
+    w2_aa = clean_core                    # 60 aa contiguous -> lower L2 (Wave 1), zero reverse excess -> beats w1!
+    w3_aa = pal_block[14:] + clean_core[:28]  # 54 aa contiguous -> pruned after w2 wins
+    q_dna = to_dna(w1_aa) + pad_dna + to_dna(w2_aa) + pad_dna + to_dna(w3_aa)
+    qf = tmp_path / "q_beat.fna"; qf.write_text(f">q_beat\n{q_dna}\n")
+
+    # Verify Window 1 alone genuinely passes Layer 3
+    q1_only = tmp_path / "q1.fna"; q1_only.write_text(f">q1\n{to_dna(w1_aa)}\n")
+    o1 = tmp_path / "o1.tsv"
+    fc.fast_search(q1_only, db, out_tsv=o1, mode="blastx", evalue=1e-2, quiet=True)
+    r1 = o1.read_text().splitlines()
+    assert len(r1) == 1, "Window 1 alone must pass Layer 3"
+    ev1 = float(r1[0].split("\t")[10])
+
+    # Run combined 3-window query with stop_scores enabled AND compare byte-identical vs stop_scores disabled (0)
+    o_stop = tmp_path / "o_stop.tsv"
+    seen_stops = []
+    real_stop = lib.fast_cpu_sw_b62_batch_stop
+    def spy_stop(*args):
+        p_n = int(args[0])
+        arr = np.ctypeslib.as_array(ctypes.cast(args[16], ctypes.POINTER(ctypes.c_int32)), shape=(p_n,)).copy()
+        seen_stops.append(arr)
+        return real_stop(*args)
+    monkeypatch.setattr(lib, "fast_cpu_sw_b62_batch_stop", spy_stop)
+    fc.fast_search(qf, db, out_tsv=o_stop, mode="blastx", evalue=1e-2, quiet=True)
+    assert len(seen_stops) >= 2 and any(int(x) > 0 for a in seen_stops for x in a), f"Expected >=2 waves with active stop_scores, got {seen_stops}"
+
+    def unstopped_sw(*args):
+        p_n = int(args[0])
+        zeros = np.zeros(p_n, dtype=np.int32)
+        a_list = list(args)
+        a_list[16] = fc._ptr(zeros)
+        return real_stop(*a_list)
+    monkeypatch.setattr(lib, "fast_cpu_sw_b62_batch_stop", unstopped_sw)
+    o_full = tmp_path / "o_full.tsv"
+    fc.fast_search(qf, db, out_tsv=o_full, mode="blastx", evalue=1e-2, quiet=True)
+
+    assert o_stop.read_text() == o_full.read_text()
+    rows = o_stop.read_text().splitlines()
+    assert len(rows) == 1
+    ev_win = float(rows[0].split("\t")[10])
+    qstart_win = int(rows[0].split("\t")[6])
+    assert ev_win < ev1, f"Expected Window 2 ({ev_win}) to beat passing Window 1 ({ev1})"
+    assert qstart_win > len(to_dna(w1_aa)) + 1000, f"Expected winning hit from Window 2, got qstart={qstart_win}"
