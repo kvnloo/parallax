@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import os
 import posixpath
+import secrets
 import shutil
 import sys
 import tarfile
@@ -275,12 +276,18 @@ def download_db(
                 else:
                     raise ValueError(f"Extracted archive for {resolved_name!r} does not contain a valid .pxdb manifest.json")
             if final_dir.exists():
-                old_dir = root / f".{subdir}.old.{os.getpid()}"
-                os.replace(final_dir, old_dir)
+                old_dir = root / f".{subdir}.old.{os.getpid()}_{secrets.token_hex(6)}"
                 try:
+                    os.replace(final_dir, old_dir)
                     os.replace(cand, final_dir)
-                finally:
-                    shutil.rmtree(old_dir, ignore_errors=True)
+                except BaseException:
+                    if old_dir.exists():
+                        if final_dir.exists():
+                            shutil.rmtree(old_dir, ignore_errors=True)
+                        else:
+                            os.replace(old_dir, final_dir)
+                    raise
+                shutil.rmtree(old_dir, ignore_errors=True)
             else:
                 os.replace(cand, final_dir)
         finally:
