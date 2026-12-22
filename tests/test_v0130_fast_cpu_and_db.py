@@ -701,3 +701,110 @@ def test_fast_makedb_preserves_bystander_files_and_respects_umask(tmp_path):
         assert (mode_blk & 0o055) == 0o055, f"Expected group/other rx on blocks/ {oct(mode_blk)}"
     finally:
         os.umask(old_umask)
+
+
+def test_v0140_seqcpu_abi_v3_mgf_parity_and_unrelated_blocks_guard(tmp_path):
+    """Verify seqcpu ABI v3, pure-B62 20-AA MGF parity vs host_arrays, and refusal on unrelated blocks/ folder."""
+    from parallax import fast_cpu as fc
+    from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
+
+    lib = fc._load_seqcpu_lib()
+    assert lib.parallax_seqcpu_abi_version() == 3
+
+    # 1. Pure-BLOSUM62 20-AA MGF exact parity vs host_arrays::evo_mgf_two_sided_cpp!
+    ha = fc._load_host_arrays_lib()
+    rng = np.random.default_rng(140)
+    Nq, Nt = 24, 40
+    qls = rng.integers(30, 220, size=Nq); tls = rng.integers(30, 220, size=Nt)
+    qo = np.zeros(Nq + 1, dtype=np.int64); qo[1:] = np.cumsum(qls)
+    to = np.zeros(Nt + 1, dtype=np.int64); to[1:] = np.cumsum(tls)
+    qa = rng.integers(0, 21, size=int(qo[-1]), dtype=np.uint8)
+    ta = rng.integers(0, 20, size=int(to[-1]), dtype=np.uint8)
+    P = 300
+    pq = rng.integers(0, Nq, size=P, dtype=np.int32)
+    pt = rng.integers(0, Nt, size=P, dtype=np.int32)
+    po = np.zeros(P, dtype=np.int32)
+    pl = (qo[pq + 1] - qo[pq]).astype(np.int32)
+    uq_idx, uq_off, uq_len, inv_q64 = fc._unique_query_windows(pq, po, pl)
+    uniq_t, inv_t = np.unique(pt.astype(np.int64), return_inverse=True)
+    inv_t64 = np.ascontiguousarray(inv_t, dtype=np.int64)
+    uniq_t64 = np.ascontiguousarray(uniq_t, dtype=np.int64)
+    b62_64 = np.ascontiguousarray(BLOSUM62_NATS, dtype=np.float64)
+    bg64 = np.ascontiguousarray(AA_BG_PROBS, dtype=np.float64)
+    for is_p in (0, 1):
+        o_new = np.empty(P, dtype=np.float32); o_old = np.empty(P, dtype=np.float32)
+        lib.fast_cpu_b62_mgf_two_sided(P, len(uq_idx), len(uniq_t64), len(fc._LAM_GRID_EVO), fc._ptr(inv_q64), fc._ptr(inv_t64), fc._ptr(uq_idx), fc._ptr(uq_off), fc._ptr(uq_len), fc._ptr(qo), fc._ptr(qa), fc._ptr(uniq_t64), fc._ptr(to), fc._ptr(ta), fc._ptr(b62_64), fc._ptr(bg64), fc._ptr(fc._LAM_GRID_EVO), float(fc._B62_LAM_REF), 1.0, is_p, fc._ptr(o_new))
+        ha.evo_mgf_two_sided_cpp(P, len(uq_idx), len(uniq_t64), len(fc._LAM_GRID_EVO), fc._ptr(inv_q64), fc._ptr(inv_t64), fc._ptr(uq_idx), fc._ptr(uq_off), fc._ptr(uq_len), fc._ptr(qo), fc._ptr(qa), fc._ptr(uniq_t64), fc._ptr(to), fc._ptr(ta), 0, 0, 0, 0, fc._ptr(b62_64), fc._ptr(bg64), fc._ptr(fc._LAM_GRID_EVO), float(fc._B62_LAM_REF), 1.0, is_p, fc._ptr(o_old))
+        assert float(np.max(np.abs(o_new - o_old))) <= 1e-6
+
+    # 2. Refuse overwriting an unrelated blocks/ folder lacking manifest.json!
+    unrel = tmp_path / "user_project"
+    (unrel / "blocks").mkdir(parents=True)
+    precious = unrel / "blocks" / "precious.txt"
+    precious.write_text("keep me\n")
+    fa = tmp_path / "p.faa"; fa.write_text(">p1\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n")
+    with pytest.raises(ValueError, match="without a PARALLAX manifest.json"):
+        fc.makedb_aa_only(fa, unrel, quiet=True)
+    assert precious.read_text() == "keep me\n"
+
+
+def test_parallax_index_scoring_version_guard(tmp_path):
+    """ParallaxIndex must reject an explicit mismatched scoring_version with a clear ValueError."""
+    from parallax.engine import ParallaxIndex
+
+    bad_idx = tmp_path / "stale_v10.pxdb"
+    bad_idx.mkdir()
+    (bad_idx / "manifest.json").write_text(json.dumps({"format_version": 2, "scoring_version": 10, "n_blocks": 1}) + "\n")
+    with pytest.raises(ValueError, match="scoring_version=10"):
+        ParallaxIndex(bad_idx)
+
+
+def test_v0140_avx2_vs_scalar_banded_dp_and_traceback_parity():
+    """Verify runtime-CPUID AVX2 banded frameshift DP & traceback match exact scalar bit-for-bit."""
+    from parallax import fast_cpu as fc
+
+    lib = fc._load_seqcpu_lib()
+    rng = np.random.default_rng(202614)
+    try:
+        for q_stride in (1, 3):
+            Nq, Nt = 32, 32
+            qls = rng.integers(12, 220, size=Nq)
+            tls = rng.integers(10, 180, size=Nt)
+            qls[0] = 3000 * q_stride
+            tls[0] = 3000
+            qo = np.zeros(Nq + 1, dtype=np.int64); qo[1:] = np.cumsum(qls)
+            to = np.zeros(Nt + 1, dtype=np.int64); to[1:] = np.cumsum(tls)
+            qa = rng.integers(0, 22, size=int(qo[-1]), dtype=np.uint8)
+            ta = rng.integers(0, 22, size=int(to[-1]), dtype=np.uint8)
+            qa[qo[0]:qo[1]] = 18; ta[to[0]:to[1]] = 18
+            for i in range(1, 12):
+                L = min(int(qls[i]) // q_stride, int(tls[i]))
+                for p in range(L):
+                    if p % 11 != 0:
+                        ta[to[i] + p] = qa[qo[i] + p * q_stride]
+
+            P = 600
+            pq = rng.integers(0, Nq, size=P, dtype=np.int32)
+            pt = rng.integers(0, Nt, size=P, dtype=np.int32)
+            pq[0] = 0; pt[0] = 0
+            for i in range(1, 12):
+                pq[i] = i; pt[i] = i
+            pqp = np.array([rng.integers(0, max(1, int(qls[q]))) for q in pq], dtype=np.int32)
+            ptp = np.array([rng.integers(0, max(1, int(tls[t]))) for t in pt], dtype=np.int32)
+            pqp[0] = 0; ptp[0] = 0
+
+            dp_avx = np.empty(P, dtype=np.float32); dp_sc = np.empty(P, dtype=np.float32)
+            tb_avx = np.empty(P * 10, dtype=np.int32); tb_sc = np.empty(P * 10, dtype=np.int32)
+
+            lib.fast_cpu_set_force_scalar(0)
+            lib.fast_cpu_sw_b62_banded_batch(P, fc._ptr(pq), fc._ptr(pt), fc._ptr(pqp), fc._ptr(ptp), fc._ptr(qo), fc._ptr(qa), q_stride, fc._ptr(to), fc._ptr(ta), 48, 11, 1, 15, -4, fc._ptr(dp_avx))
+            lib.fast_cpu_sw_b62_banded_traceback(P, fc._ptr(pq), fc._ptr(pt), fc._ptr(pqp), fc._ptr(ptp), fc._ptr(qo), fc._ptr(qa), q_stride, fc._ptr(to), fc._ptr(ta), 48, 11, 1, 15, -4, fc._ptr(tb_avx))
+
+            lib.fast_cpu_set_force_scalar(1)
+            lib.fast_cpu_sw_b62_banded_batch(P, fc._ptr(pq), fc._ptr(pt), fc._ptr(pqp), fc._ptr(ptp), fc._ptr(qo), fc._ptr(qa), q_stride, fc._ptr(to), fc._ptr(ta), 48, 11, 1, 15, -4, fc._ptr(dp_sc))
+            lib.fast_cpu_sw_b62_banded_traceback(P, fc._ptr(pq), fc._ptr(pt), fc._ptr(pqp), fc._ptr(ptp), fc._ptr(qo), fc._ptr(qa), q_stride, fc._ptr(to), fc._ptr(ta), 48, 11, 1, 15, -4, fc._ptr(tb_sc))
+
+            assert np.array_equal(dp_avx, dp_sc), f"DP AVX2 vs scalar mismatch (q_stride={q_stride})"
+            assert np.array_equal(tb_avx, tb_sc), f"TB AVX2 vs scalar mismatch (q_stride={q_stride})"
+    finally:
+        lib.fast_cpu_set_force_scalar(0)

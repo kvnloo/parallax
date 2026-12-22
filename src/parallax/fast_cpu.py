@@ -29,7 +29,7 @@ import numpy as np
 
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 2
+SEQCPU_ABI_VERSION = 3
 FAST_GO = 11
 FAST_GE = 1
 FAST_FS = 15
@@ -129,6 +129,14 @@ def _load_seqcpu_lib():
         lib.fast_cpu_sw_b62_banded_traceback.restype = None
         lib.fast_cpu_sw_b62_batch.argtypes = [_L, _P, _P, _P, _P, _P, _P, _I, _P, _P, _I, _I, _I, _I, _I, _I, _P]
         lib.fast_cpu_sw_b62_batch.restype = None
+        _D = ctypes.c_double
+        lib.fast_cpu_b62_mgf_two_sided.argtypes = [
+            _L, _L, _L, _I, _P, _P, _P, _P, _P, _P, _P,
+            _P, _P, _P, _P, _P, _P, _D, _D, _I, _P,
+        ]
+        lib.fast_cpu_b62_mgf_two_sided.restype = None
+        lib.fast_cpu_set_force_scalar.argtypes = [_I]
+        lib.fast_cpu_set_force_scalar.restype = None
         _SEQCPU_LIB = lib
         return lib
     raise RuntimeError(
@@ -304,6 +312,11 @@ def makedb_aa_only(
         items.append((h, len(arr), name, arr))
 
     out = Path(out_dir)
+    if (out / "blocks").exists() and not (out / "manifest.json").is_file():
+        raise ValueError(
+            f"Directory {out} already contains a 'blocks/' entry without a PARALLAX manifest.json. "
+            "Refusing to overwrite an unrelated directory; pass a dedicated index path."
+        )
     if len(items) == 0 and (out / "manifest.json").is_file():
         old_man = json.loads((out / "manifest.json").read_text())
         if int(old_man.get("total_targets", 0)) > 0:
@@ -429,8 +442,8 @@ def load_bundled_fast_cal() -> dict:
     if p.is_file():
         return json.loads(p.read_text())
     return {
-        "blastp": {"lam0": 0.699, "K0": 1.232504e-06, "h_entropy": 0.38, "lam_rev": 0.699, "K_rev": 1.232504e-06},
-        "blastx": {"lam0": 0.758, "K0": 1.472664e-06, "h_entropy": 0.38, "lam_rev": 0.758, "K_rev": 7.36332e-07},
+        "blastp": {"lam0": 0.703, "K0": 1.447678e-06, "h_entropy": 0.38, "lam_rev": 0.703, "K_rev": 1.447678e-06},
+        "blastx": {"lam0": 0.762, "K0": 1.867836e-06, "h_entropy": 0.38, "lam_rev": 0.762, "K_rev": 9.33918e-07},
     }
 
 
@@ -464,7 +477,7 @@ def _solve_b62_mgf_ratio_cpp(
     is_protein: bool,
 ) -> np.ndarray:
     """Exact two-sided symmetric BLOSUM62 Layer-2 MGF ratio lam*(Q,T)/lam_ref via libparallax_arrays."""
-    ha = _load_host_arrays_lib()
+    lib = _load_seqcpu_lib()
     P = len(pq)
     if P == 0:
         return np.empty(0, dtype=np.float32)
@@ -481,12 +494,12 @@ def _solve_b62_mgf_ratio_cpp(
     bg64 = np.ascontiguousarray(AA_BG_PROBS, dtype=np.float64)
     out = np.empty(P, dtype=np.float32)
 
-    ha.evo_mgf_two_sided_cpp(
+    lib.fast_cpu_b62_mgf_two_sided(
         P, len(uq_idx), len(uniq_t64), len(_LAM_GRID_EVO),
         _ptr(inv_q64), _ptr(inv_t64),
         _ptr(uq_idx), _ptr(uq_off), _ptr(uq_len), _ptr(qo64), _ptr(qa8),
-        _ptr(uniq_t64), _ptr(to64), _ptr(ta8), 0, 0, 0,
-        0, _ptr(b62_64), _ptr(bg64), _ptr(_LAM_GRID_EVO),
+        _ptr(uniq_t64), _ptr(to64), _ptr(ta8),
+        _ptr(b62_64), _ptr(bg64), _ptr(_LAM_GRID_EVO),
         float(_B62_LAM_REF), 1.0, int(is_protein), _ptr(out),
     )
     return out
@@ -774,55 +787,90 @@ def _search_chunk(
                 capped_items.append(kv)
 
         M = len(capped_items)
-        tb_pq = np.array([int(k_pq[kv[1][2]]) for kv in capped_items], dtype=np.int32)
-        tb_pt = np.array([kv[0][1] for kv in capped_items], dtype=np.int32)
-        tb_qp = np.array([int(k_qp[kv[1][2]]) for kv in capped_items], dtype=np.int32)
-        tb_tp = np.array([int(k_tp[kv[1][2]]) for kv in capped_items], dtype=np.int32)
+        sel_k = np.fromiter((kv[1][2] for kv in capped_items), dtype=np.int64, count=M)
+        tb_pq = np.ascontiguousarray(k_pq[sel_k], dtype=np.int32)
+        tb_pt = np.fromiter((kv[0][1] for kv in capped_items), dtype=np.int32, count=M)
+        tb_qp = np.ascontiguousarray(k_qp[sel_k], dtype=np.int32)
+        tb_tp = np.ascontiguousarray(k_tp[sel_k], dtype=np.int32)
         tb_out = np.empty(M * 10, dtype=np.int32)
         lib.fast_cpu_sw_b62_banded_traceback(
             M, _ptr(tb_pq), _ptr(tb_pt), _ptr(tb_qp), _ptr(tb_tp), _ptr(q_offsets), _ptr(q_aa_flat), q_stride,
             _ptr(t_offsets), _ptr(t_aa), FAST_HALF_BAND,
             FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN, _ptr(tb_out),
         )
-        tb_2d = tb_out.reshape(M, 10)
+        tb_rows = tb_out.reshape(M, 10).tolist()
+        tb_pq_list = tb_pq.tolist()
         t_tb += time.perf_counter() - tb0
 
-        for m_i, ((qi, ti), (ev_v, bs_v, _)) in enumerate(capped_items):
-            si = int(tb_pq[m_i])
-            qs0, qe0, ts0, te0_t, alen, n_id, n_mis, n_go, n_fs, _ = [int(x) for x in tb_2d[m_i]]
-            if alen <= 0:
-                continue
-            pident = 100.0 * n_id / alen
-            tlen_aa = int(t_offsets[ti + 1] - t_offsets[ti])
-            ws = int(strand_wstart[si]); we = int(strand_wend[si])
-            if is_prot:
-                qstart, qend = ws + qs0 + 1, ws + qe0 + 1
-                qcov = 100.0 * (abs(qend - qstart) + 1) / max(1, q_raw_lens[qi])
-                frame_str = "0"
-            else:
-                qlen_nt = q_raw_lens[qi]
-                if not strand_is_rc[si]:
+        is_default_cols = (cols == _DEFAULT_OUTFMT)
+        sw_list = strand_wstart.tolist()
+        we_list = strand_wend.tolist()
+        rc_list = strand_is_rc.tolist()
+
+        if is_default_cols:
+            for m_i, ((qi, ti), (ev_v, bs_v, _)) in enumerate(capped_items):
+                qs0, qe0, ts0, te0_t, alen, n_id, n_mis, n_go, _, _ = tb_rows[m_i]
+                if alen <= 0:
+                    continue
+                si = tb_pq_list[m_i]
+                ws = sw_list[si]
+                if is_prot:
                     qstart = ws + qs0 + 1
-                    qend = min(qlen_nt, ws + qe0 + 3)
-                    frame_str = str(((ws + qs0) % 3) + 1)
+                    qend = ws + qe0 + 1
                 else:
-                    # Window slice is sb[ws:we]; reversed coordinate inside slice maps back to full contig [ws+1 .. we]!
-                    qstart = we - qs0
-                    qend = max(1, we - (qe0 + 2))
-                    frame_str = str(-(((qlen_nt - qstart) % 3) + 1))
-                qcov = 100.0 * (abs(qend - qstart) + 1) / max(1, qlen_nt)
-            row_dict = {
-                "qseqid": q_names[qi], "sseqid": t_names[ti],
-                "pident": f"{pident:.2f}", "length": alen, "mismatch": n_mis, "gapopen": n_go,
-                "qstart": qstart, "qend": qend, "sstart": ts0 + 1, "send": te0_t + 1,
-                "evalue": f"{ev_v:.2e}", "bitscore": f"{bs_v:.1f}",
-                "qlen": q_raw_lens[qi], "slen": tlen_aa, "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": frame_str,
-            }
-            tn = t_names[ti]
-            line = _format_hit_row(cols, row_dict)
-            prev_h = best_per_qt_all[qi].get(tn)
-            if prev_h is None or ev_v < prev_h[0] or (ev_v == prev_h[0] and bs_v > prev_h[1]):
-                best_per_qt_all[qi][tn] = (ev_v, bs_v, line)
+                    if not rc_list[si]:
+                        qstart = ws + qs0 + 1
+                        qend = ws + qe0 + 3
+                        ql_nt = q_raw_lens[qi]
+                        if qend > ql_nt:
+                            qend = ql_nt
+                    else:
+                        we = we_list[si]
+                        qstart = we - qs0
+                        qend = we - (qe0 + 2)
+                        if qend < 1:
+                            qend = 1
+                tn = t_names[ti]
+                prev_h = best_per_qt_all[qi].get(tn)
+                if prev_h is None or ev_v < prev_h[0] or (ev_v == prev_h[0] and bs_v > prev_h[1]):
+                    line = f"{q_names[qi]}\t{tn}\t{100.0 * n_id / alen:.2f}\t{alen}\t{n_mis}\t{n_go}\t{qstart}\t{qend}\t{ts0 + 1}\t{te0_t + 1}\t{ev_v:.2e}\t{bs_v:.1f}\n"
+                    best_per_qt_all[qi][tn] = (ev_v, bs_v, line)
+        else:
+            for m_i, ((qi, ti), (ev_v, bs_v, _)) in enumerate(capped_items):
+                qs0, qe0, ts0, te0_t, alen, n_id, n_mis, n_go, n_fs, _ = tb_rows[m_i]
+                if alen <= 0:
+                    continue
+                si = tb_pq_list[m_i]
+                pident = 100.0 * n_id / alen
+                tlen_aa = int(t_offsets[ti + 1] - t_offsets[ti])
+                ws = sw_list[si]; we = we_list[si]
+                if is_prot:
+                    qstart, qend = ws + qs0 + 1, ws + qe0 + 1
+                    qcov = 100.0 * (abs(qend - qstart) + 1) / max(1, q_raw_lens[qi])
+                    frame_str = "0"
+                else:
+                    qlen_nt = q_raw_lens[qi]
+                    if not rc_list[si]:
+                        qstart = ws + qs0 + 1
+                        qend = min(qlen_nt, ws + qe0 + 3)
+                        frame_str = str(((ws + qs0) % 3) + 1)
+                    else:
+                        qstart = we - qs0
+                        qend = max(1, we - (qe0 + 2))
+                        frame_str = str(-(((qlen_nt - qstart) % 3) + 1))
+                    qcov = 100.0 * (abs(qend - qstart) + 1) / max(1, qlen_nt)
+                row_dict = {
+                    "qseqid": q_names[qi], "sseqid": t_names[ti],
+                    "pident": f"{pident:.2f}", "length": alen, "mismatch": n_mis, "gapopen": n_go,
+                    "qstart": qstart, "qend": qend, "sstart": ts0 + 1, "send": te0_t + 1,
+                    "evalue": f"{ev_v:.2e}", "bitscore": f"{bs_v:.1f}",
+                    "qlen": q_raw_lens[qi], "slen": tlen_aa, "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": frame_str,
+                }
+                tn = t_names[ti]
+                line = _format_hit_row(cols, row_dict)
+                prev_h = best_per_qt_all[qi].get(tn)
+                if prev_h is None or ev_v < prev_h[0] or (ev_v == prev_h[0] and bs_v > prev_h[1]):
+                    best_per_qt_all[qi][tn] = (ev_v, bs_v, line)
 
     per_q_hits: list[list[tuple]] = []
     for qi in range(n_q):
@@ -970,8 +1018,12 @@ def fast_tblastn(
         # Widen internal swapped-role E-value threshold using exact 4-corner Bonferroni area ratio max(A_bx / A_tn)!
         q_lens_arr = [max(1.0, float(len(s))) for _, s in q_recs] or [1.0]
         s_lens_arr = [max(1.0, float(len(s) // 3)) for _, s in s_recs] or [1.0]
-        q_corners = np.array([min(q_lens_arr), min(q_lens_arr), max(q_lens_arr), max(q_lens_arr)], dtype=np.float64)
-        s_corners = np.array([min(s_lens_arr), max(s_lens_arr), min(s_lens_arr), max(s_lens_arr)], dtype=np.float64)
+        q_min, q_max = min(q_lens_arr), max(q_lens_arr)
+        s_min, s_max = min(s_lens_arr), max(s_lens_arr)
+        lh_tn_est = math.log(max(1.0, K0 * (2.0 * q_max) * float(s_tot_aa))) / max(1e-6, h_ent)
+        q_mid = min(q_max, max(q_min, lh_tn_est))
+        q_corners = np.array([q_min, q_min, q_mid, q_mid, q_max, q_max], dtype=np.float64)
+        s_corners = np.array([s_min, s_max, s_min, s_max, s_min, s_max], dtype=np.float64)
         a_bx_c = _pair_bonferroni_area_vec(s_corners, q_corners, float(q_tot_aa), n_q_prot, K0, h_ent, False)
         a_tn_c = _pair_bonferroni_area_vec(q_corners, s_corners, float(s_tot_aa), n_subj, K0, h_ent, False)
         max_ratio = float(np.max(a_bx_c / np.maximum(1e-30, a_tn_c)))

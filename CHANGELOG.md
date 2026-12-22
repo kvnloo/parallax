@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.14.0] - 2026-12-22
+
+### Fast CPU Engine Speed & Memory Overhaul (100% Byte-Exact Output Parity with v0.13.0)
+- **Dedicated Pure-BLOSUM62 20-AA FP64 Layer-2 MGF Kernel (`parallax_seqcpu` ABI v3):** Replaced the generic RVQ-sized 3D MGF buffer with a direct 20-amino-acid FP64 dot product against a compact 140 KB exponential table, cutting 4-task mean host `VmHWM` by 68.0% (independent of AVX2) (**1,939.0 MB -> 619.7 MB**, using 39% less RAM than `DIAMOND 2.2.9 --sensitive -F 15` and 5.9x less RAM than `MMseqs2 -s 7.5`) with zero E-value drift (`max |diff| <= 1e-6`).
+- **Runtime-CPUID AVX2 Banded Frameshift DP & Traceback (`pshufb` + 4-Step Max-Plus Prefix Scan):** Vectorized both forward banded frameshift Smith–Waterman (2.9x faster) and banded traceback (3.0x faster) on x86-64 AVX2 with runtime CPUID dispatch, unaligned loads/stores, automatic `int32` saturation fallback, and verified SHA-256 bit-exact parity against true 0-AVX2 scalar builds across `CATH40 blastp` and all four real-CDS benchmarks (~9% wall speedup on x86-64 without AVX2, with the same 68% RAM reduction).
+- **8-Byte SoA Prefilter + Exact Monotone Top-k Pruning + 64-Bin Parallel Merge + 3-Stage Software Prefetch:** Packed an exact 11-bit bijective hash tag and all 7 seed residues into one 8-byte hot entry (`HASH_BITS = 21`), eliminated the single-threaded chunk merge, added mathematically exact monotone top-k threshold pruning (preserving 100% target-shuffle invariance), and streamlined default `outfmt 6` formatting.
+- **Matched 32-Thread CPU Results (3x interleaved medians, 558k Swiss-Prot, 0 GPU):** 4-task mean wall time dropped **43.0%** (**13.06 s -> 7.44 s**), beating `MMseqs2 -s 7.5` (9.65 s, 3,642 MB), `DIAMOND 2.2.9 --sensitive` (10.12 s, 1,007 MB), `DIAMOND 2.2.9 --sensitive -F 15` (11.89 s, 1,013 MB), and `DIAMOND 2.2.9 --ultra-sensitive` (24.16 s, 2,726 MB) on mean wall time and peak RAM while preserving exact v0.13.0 outputs (`SHA-256` identical across all four real-CDS tasks, 0 structureless FPs at `E <= 1e-3` and `1e-5` across 5k–1.1M targets, and 0 short-read FPs at `E <= 1e-5` across 51–150 nt).
+
+### Guardrails & Polish
+- **Safe `makedb --fast` directory guard:** Refuses overwriting an existing directory containing an unrelated `blocks/` folder without a PARALLAX `manifest.json`.
+- **`ParallaxIndex` `scoring_version` check:** Records `scoring_version` on new ProstT5 manifests and raises a clear `ValueError` if an index carries an explicit incompatible `scoring_version` (while continuing to load v0.11–v0.13 indexes and the live v0.13.0 prebuilt Swiss-Prot archives unchanged).
+- **Build, test & calibration polish:** Removed unused `pack_6aa` so macOS Clang `-Wall -Wextra -Werror` builds cleanly, honored `-DPARALLAX_DISABLE_RUNTIME_AVX2=1`, added a runtime scalar parity test (`fast_cpu_set_force_scalar`) covering AVX2 banded DP & traceback, synced the offline fallback dict in `load_bundled_fast_cal()` to `alp_fast_b62.json`, added the `lh_tn(q_max)` interior corner in `fast_tblastn` area-ratio widening, refreshed `benchmarks/scorecard.json` `c3_sweep`, and updated CI wheel tests to verify `parallax_seqcpu_abi_version() == 3`.
+
 ## [0.13.0] - 2026-12-21
 
 ### Added

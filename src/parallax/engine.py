@@ -758,6 +758,12 @@ class ParallaxIndex:
                     f"Index {self.index_dir} is a sequence-only fast CPU index (mode='aa_only'). "
                     "Pass --fast to search it on CPU, or rebuild with `parallax makedb` (without --fast) for full ProstT5 structural search."
                 )
+            idx_sv = man.get("scoring_version")
+            if idx_sv is not None and int(idx_sv) != SCORING_VERSION:
+                raise ValueError(
+                    f"Index {self.index_dir} has scoring_version={idx_sv}, expected {SCORING_VERSION}. "
+                    "Rebuild the index with `parallax makedb`."
+                )
             self.format_version = int(man.get("format_version", 2))
             self.t_conf_packed = bool(man.get("t_conf_packed", False))
             self.model_sha256 = man.get("model_sha256", "")
@@ -1035,6 +1041,7 @@ def index(
 
     manifest = {
         "format_version": 2,
+        "scoring_version": SCORING_VERSION,
         "t_conf_packed": True,
         "n_blocks": block_id,
         "total_targets": total_targets,

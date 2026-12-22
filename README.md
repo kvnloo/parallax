@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.13.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.13.0)
+[![Release](https://img.shields.io/badge/release-v0.14.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.14.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,41 +22,40 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.13.0
+## What's New in v0.14.0
 
-- **Zero-Torch Fast CPU Mode (`--fast`):** Explicit `--fast` flag across `makedb`, `blastx`, `blastp`, `tblastn`, and `tblastx` via portable C++ (`libparallax_seqcpu`, runtime CPUID AVX2 with bit-identical scalar fallback).
-- **Instant Startup & Direct Reuse:** Starts in under 0.1 s without importing `torch`, `transformers`, or `numba`, and reuses `t_aa.npy` directly from any full ProstT5 `.pxdb` with zero rebuild.
-- **Competitive CPU Frameshift Search:** On 4 unseen CDS tasks vs. 558k Swiss-Prot (32 threads, no GPU), `--fast` averages **16.76 s** / **0.5221** discovery (**0.8872** coverage), matching DIAMOND `--sensitive -F 15` wall time (16.86 s / 0.5285) and beating it on 5% frameshifts (12.73 s / 0.4660 vs. 18.55 s / 0.4620).
-- **Higher Yield than Non-Frameshift CPU Defaults:** Beats DIAMOND `--sensitive` (0.4816) and MMseqs2 `-s 7.5` (0.4900 / 3,651 MB RAM) on 4-task mean discovery, and runs 4.0× faster than DIAMOND `--ultra -F 15` (66.63 s).
-- **Prebuilt Reference Databases (`parallax download-db`):** One-command download of SHA-256-verified **UniProtKB/Swiss-Prot 2026_04** (576,073 proteins, CC BY 4.0) — full ProstT5 (761.1 MB) or `--fast` sequence-only (116.9 MB).
-- **Zero-Dependency Safe Transfers:** Uses Python stdlib only with resumable HTTP Range downloads and strict pre-extraction archive checks; UniRef50 (~65 GB) is planned next on Hugging Face Hub ([hosting plan](docs/PREBUILT_INDEX_PLAN.md)).
-- **Default ProstT5 Mode Unchanged:** Zero-byte output drift vs. v0.12.0 / v0.12.1 (SHA-256 identical on `cath40_blastp` and `dev_eve_pure`), direct `scoring_version = 11` `.pxdb` compatibility, and 0 regressions across all 204 default-mode metrics.
+- **68% Lower `--fast` Peak RAM (1,939 MB -> 620 MB, independent of AVX2):** Dedicated pure-BLOSUM62 20-AA FP64 Layer-2 MGF kernel (`libparallax_seqcpu` ABI v3) eliminates the 3D RVQ-sized MGF table on sequence-only runs, using 39% less RAM than DIAMOND 2.2.9 `--sensitive -F 15` (1,013 MB) and 5.9× less RAM than MMseqs2 `-s 7.5` (3,642 MB).
+- **43% Faster `--fast` on x86-64 AVX2 (13.06 s -> 7.44 s on 32t):** Runtime-CPUID AVX2 banded frameshift DP (2.9×) and traceback (3.0×), 8-byte SoA seed table with 3-stage prefetch, exact monotone top-k pruning, and parallel merge (~9% faster without AVX2 on x86-64; same 68% RAM drop).
+- **Pareto-Dominant Zero-Torch CPU Search:** On 4-task means, `--fast` beats MMseqs2 `-s 7.5` (9.65 s / 3,642 MB / 0.4900), DIAMOND 2.2.9 `--sensitive` (10.12 s / 1,007 MB / 0.4816), and `--ultra` (24.16 s / 2,726 MB / 0.4886) on speed, RAM, and yield, and runs 1.6× faster than `--sensitive -F 15` (11.89 s / 1,013 MB) with byte-exact v0.13.0 outputs.
+- **Prebuilt Reference Databases (`parallax download-db`):** Reuses the live v0.13.0 SHA-256-verified **UniProtKB/Swiss-Prot 2026_04** archives (576,073 proteins, CC BY 4.0) — full ProstT5 (761.1 MB) or `--fast` sequence-only (116.9 MB) — via zero-dependency resumable HTTP transfers ([hosting plan](docs/PREBUILT_INDEX_PLAN.md)).
+- **Guardrails & Zero Default Drift:** `makedb --fast` refuses overwriting an unrelated `blocks/` folder lacking `manifest.json`, `ParallaxIndex` checks explicit `scoring_version` mismatches, and default ProstT5 mode has zero-byte output drift vs. v0.12.0 / v0.13.0 (0 regressions across all 295 tracked metrics).
 
 ## Benchmarks at a Glance
 
-![PARALLAX v0.13.0 Master Benchmarks](figures/fig_master_benchmarks_v0130.png)
+![PARALLAX v0.14.0 Master Benchmarks](figures/fig_master_benchmarks_v0140.png)
 
-Default PARALLAX v0.13.0 ran on 1× NVIDIA H100 80 GB GPU + 32 CPU threads (byte-identical to v0.12.0). `PARALLAX --fast`, **DIAMOND 2.2.9**, and **MMseqs2** ran head-to-head on one dedicated 32-core CPU host (fresh OS subprocess medians, zero GPU); **Foldseek-ProstT5** (`blastp` only) ran on 1× H100 GPU. All values come from the [benchmark results JSON](benchmarks/scorecard.json).
+Default PARALLAX v0.14.0 ran on 1× NVIDIA H100 GPU + 32 CPU threads (byte-identical to v0.12.0/v0.13.0). `PARALLAX --fast`, **DIAMOND 2.2.9**, and **MMseqs2** ran head-to-head on one 32-core x86-64 AVX2 CPU host (3× interleaved medians, zero GPU); **Foldseek-ProstT5** ran on 1× H100. All values come from [scorecard.json](benchmarks/scorecard.json).
 
 ### Fast CPU Mode (`--fast`) Matched 32-Thread CPU Shootout (558k Swiss-Prot, Zero GPU)
 
 | Method (32t CPU, same host) | Sulfolobus wall (s) | Sulfolobus disc | Synech. 300bp wall (s) | Synech. 300bp disc | Synech. 5% fs wall (s) | Synech. 5% fs disc | M. pneum. C4 wall (s) | M. pneum. C4 disc | Mean wall (s) | Mean RAM (MB) | Mean disc@1e-5 | Mean qcov |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **PARALLAX --fast (32t CPU)** | **33.01** | **0.5788** | **6.77** | **0.5010** | **12.73** | **0.4660** | **14.52** | **0.5428** | **16.76** | **1926.2** | **0.5221** | **0.8872** |
-| DIAMOND 2.2.9 `--fast` | 3.04 | 0.4027 | 2.24 | 0.3260 | 2.50 | 0.1950 | 2.80 | 0.3854 | 2.65 | 890.3 | 0.3273 | 0.7915 |
-| DIAMOND 2.2.9 `--sensitive` | 15.61 | 0.5783 | 12.34 | 0.5050 | 14.11 | 0.3070 | 14.55 | 0.5359 | 14.15 | 1007.5 | 0.4816 | 0.7797 |
-| DIAMOND 2.2.9 `--sensitive -F 15` | 18.85 | 0.5939 | 13.19 | 0.5110 | 18.55 | 0.4620 | 16.85 | 0.5470 | 16.86 | 1011.5 | 0.5285 | 0.8769 |
-| DIAMOND 2.2.9 `--ultra-sensitive` | 44.60 | 0.5874 | 29.06 | 0.5150 | 38.52 | 0.3080 | 38.67 | 0.5442 | 37.71 | 2716.5 | 0.4886 | 0.7803 |
-| DIAMOND 2.2.9 `--ultra -F 15` | 84.43 | 0.6098 | 42.91 | 0.5200 | 68.84 | 0.4810 | 70.34 | 0.5608 | 66.63 | 2750.2 | 0.5429 | 0.8780 |
-| MMseqs2 `-s 7.5` (`lcl\|` restored) | 19.30 | 0.5852 | 8.09 | 0.5160 | 19.51 | 0.3230 | 14.44 | 0.5359 | 15.34 | 3650.6 | 0.4900 | 0.7230 |
+| **PARALLAX --fast (32t CPU)** | **14.96** | **0.5788** | **2.71** | **0.5010** | **5.59** | **0.4660** | **6.51** | **0.5428** | **7.44** | **619.7** | **0.5221** | **0.8872** |
+| PARALLAX v0.13.0 --fast | 26.29 | 0.5788 | 4.96 | 0.5010 | 9.70 | 0.4660 | 11.30 | 0.5428 | 13.06 | 1939.0 | 0.5221 | 0.8872 |
+| DIAMOND 2.2.9 `--fast` | 2.19 | 0.4027 | 1.79 | 0.3260 | 2.18 | 0.1950 | 2.42 | 0.3854 | 2.14 | 884.8 | 0.3273 | 0.7915 |
+| MMseqs2 `-s 7.5` (`lcl\|` restored) | 13.10 | 0.5852 | 5.12 | 0.5160 | 12.03 | 0.3230 | 8.34 | 0.5359 | 9.65 | 3642.3 | 0.4900 | 0.7230 |
+| DIAMOND 2.2.9 `--sensitive` | 10.72 | 0.5783 | 9.72 | 0.5050 | 9.95 | 0.3070 | 10.07 | 0.5359 | 10.12 | 1006.9 | 0.4816 | 0.7797 |
+| DIAMOND 2.2.9 `--sensitive -F 15` | 13.09 | 0.5939 | 9.95 | 0.5110 | 12.20 | 0.4620 | 12.34 | 0.5470 | 11.89 | 1013.1 | 0.5285 | 0.8769 |
+| DIAMOND 2.2.9 `--ultra-sensitive` | 28.52 | 0.5874 | 20.94 | 0.5150 | 22.84 | 0.3080 | 24.36 | 0.5442 | 24.16 | 2726.0 | 0.4886 | 0.7803 |
+| DIAMOND 2.2.9 `--ultra -F 15` | 54.74 | 0.6098 | 28.54 | 0.5200 | 44.10 | 0.4810 | 50.37 | 0.5608 | 44.43 | 2768.1 | 0.5429 | 0.8780 |
 
-*8-thread check (`Synechocystis` 300 bp / `Sulfolobus` vs. 558k Swiss-Prot): `PARALLAX --fast` 17.29 s / 104.27 s, DIAMOND `--sensitive` 34.17 s / 39.18 s, DIAMOND `--sensitive -F 15` 34.57 s / 47.13 s, MMseqs2 `-s 7.5` 22.83 s / 55.74 s.*
+*8-thread check (`Synechocystis` 300 bp / `Sulfolobus` vs. 558k Swiss-Prot): `PARALLAX --fast` 7.38 s / 46.91 s (506 / 814 MB), v0.13.0 14.24 s / 85.24 s, DIAMOND 2.2.9 `--sensitive` 28.25 s / 29.90 s, DIAMOND 2.2.9 `--sensitive -F 15` 29.34 s / 36.65 s, MMseqs2 `-s 7.5` 15.73 s / 43.94 s.*
 
-*`PARALLAX --fast` 558k index build: 8.64 s, 719 MB RAM, 220.2 MB disk. Blind-2 Pure EVEs (no GPU): **0.800** recall at E ≤ 1e-5, **0.898** AUPRC, **0.00** FP/Mb in 4.5 s; 0 FPs at E ≤ 1e-5 across all 18 synthetic/reversed & 51–150 nt short-read nulls (hg38 intergenic 1k vs. 5k CATH40: 48/12/9 at 0.1/1e-3/1e-5).*
+*`PARALLAX --fast` 558k index build (3× matched medians): 5.81 s, 726 MB RAM, 220.2 MB disk. Blind-2 Pure EVEs (no GPU): **0.800** recall at E ≤ 1e-5, **0.898** AUPRC, **0.00** FP/Mb in 2.42 s; 0 FPs at E ≤ 1e-5 across all 18 synthetic/reversed & 51–150 nt short-read nulls (hg38 intergenic 1k vs. 5k CATH40: 48/12/9 at 0.1/1e-3/1e-5).*
 
 ### Default Structural Mode: Independent Open Benchmark (9 Datasets + SCOPe40 2.08)
 
-| Benchmark | Metric | Best Incumbent | PARALLAX v0.11.1 | **PARALLAX v0.13.0** | Delta vs. Best Incumbent |
+| Benchmark | Metric | Best Incumbent | PARALLAX v0.11.1 | **PARALLAX v0.14.0** | Delta vs. Best Incumbent |
 |---|---|---:|---:|---:|---:|
 | **SCOPe40 2.08 `blastp`** (1,000q → 22,422t) | SF AUC1 / Decoys 1e-3 / 1e-5 | Foldseek-ProstT5 GPU: 0.5833 / 64 / — | 0.5872 / 3 / 0 | **0.5905 / 3 / 0** | +0.0072 |
 | **CATH40 `blastp`** (1,000q → 68,706t) | SF AUC1 / F1@1e-3 / Decoys | Foldseek-ProstT5 GPU: 0.5313 / 0.9221 / 86 | 0.5449 / 0.9128 / 9 | **0.5512 / 0.9145 / 9** | +0.0199 |
@@ -73,7 +72,7 @@ Default PARALLAX v0.13.0 ran on 1× NVIDIA H100 80 GB GPU + 32 CPU threads (byte
 
 ### Default Structural Mode: Matched 3-Repeat 32-Thread CDS Speed, Host RAM & Solo-GPU VRAM (558k Swiss-Prot)
 
-| Dataset | PARALLAX v0.10.2 | PARALLAX v0.11.1 | **PARALLAX v0.13.0 (Wall / RAM / VRAM)** | Delta vs. v0.11.1 |
+| Dataset | PARALLAX v0.10.2 | PARALLAX v0.11.1 | **PARALLAX v0.14.0 (Wall / RAM / VRAM)** | Delta vs. v0.11.1 |
 |---|---:|---:|---:|---:|
 | **Sulfolobus CDS** | 61.27 s / 15,524 MB / 29,633 MB | 64.75 s / 6,465 MB / 15,743 MB | **55.78 s / 6,179 MB / 11,907 MB** | -13.9% wall / -24.4% VRAM |
 | **Synechocystis 300 bp** | 22.96 s / 14,241 MB / 10,119 MB | 20.89 s / 5,844 MB / 8,791 MB | **15.40 s / 5,560 MB / 6,361 MB** | -26.3% wall / -27.6% VRAM |
@@ -86,7 +85,7 @@ Default PARALLAX v0.13.0 ran on 1× NVIDIA H100 80 GB GPU + 32 CPU threads (byte
 
 ### Internal Dev & Held-Out Fold Panel (Default Structural Mode)
 
-| Benchmark | Metric | Best Incumbent | PARALLAX v0.11.1 | **PARALLAX v0.13.0** |
+| Benchmark | Metric | Best Incumbent | PARALLAX v0.11.1 | **PARALLAX v0.14.0** |
 |---|---|---:|---:|---:|
 | **Dev SCOPe40 `blastx`** (2,000q → 23,352t) | Fam / SF / Fold / Decoys 1e-3 | DIAMOND `-F 15`: 0.420 / 0.205 / 0.0003 / 7 | 0.7951 / 0.5769 / 0.0645 / 13 | **0.7983 / 0.5804 / 0.0649 / 13** |
 | **Blind-1 `blastx`** (1,000q → 6,658t, 251 folds) | Fam / SF / Fold / Decoys 1e-3 | DIAMOND `-F 15`: 0.432 / 0.220 / 0.0006 / 7 | 0.8406 / 0.6481 / 0.0912 / 0 | **0.8404 / 0.6532 / 0.0940 / 0** |
@@ -101,9 +100,9 @@ Default PARALLAX v0.13.0 ran on 1× NVIDIA H100 80 GB GPU + 32 CPU threads (byte
 | **Blind-4 Viral Genomes** (500 genomes) | Disc@1e-5 / `qcovhsp` | DIAMOND `-F 15`: 0.806 / 0.835 | 0.8080 / 0.8487 | **0.8160** / 0.8376 *(558k Swiss-Prot)* |
 | **10,000q Scale Throughput** (558k Swiss-Prot) | Queries / s | MMseqs2 `-s 7.5`: 232.9 | 98.2 *(101.8 s)* | **121.4** *(82.4 s)* |
 
-### Null Calibration & Invariance Summary (v0.13.0)
+### Null Calibration & Invariance Summary (v0.14.0)
 
-| Null / Invariance Test | Default ProstT5 (v0.13.0) | **PARALLAX v0.13.0** |
+| Null / Invariance Test | Default ProstT5 (v0.14.0) | **PARALLAX v0.14.0** |
 |---|---:|---:|
 | **Role-swap cath40 vs rev-sprot 2k blastp** (E ≤ 0.1 / 1e-3 / 1e-5) | 96 / 5 / 1 *(1.01×)* | **96 / 5 / 1** *(fast: 75 / 1 / 0)* |
 | **Role-swap cath40 vs rev-sprot 2k blastx** (E ≤ 0.1 / 1e-3 / 1e-5) | 89 / 4 / 0 *(0.94×)* | **89 / 4 / 0** *(fast: 95 / 1 / 0)* |
@@ -189,7 +188,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
 
 - **Fast CPU vs. Full Structural Mode:** `--fast` is sequence-only (BLOSUM62). Excluding frameshifts, 3-task CDS discovery is 0.5409 vs. 0.5397 (DIAMOND `--sensitive`), 0.5457 (MMseqs2), and 0.5506 (DIAMOND `--sensitive -F 15`); for twilight-zone structural homology (CATH40 0.145 vs. 0.551), use default ProstT5 mode.
 - **Fast CPU Platform & Option Scope:** On Linux, `--fast` uses OpenMP multi-threading; on macOS, `--fast` runs single-threaded. `--max-hsps` and `--resume` apply to default mode only, and `tblastn`/`tblastx --fast` emit one best HSP per pair.
-- **Large `tblastn --fast` Queries:** Querying thousands of proteins against one long contig can drop a protein's only hit beyond the 128-target per-window shortlist (293 of 303 retained in a 20,000-protein query).
+- **Large `tblastn --fast` Queries:** Querying thousands of proteins against one long contig can drop a protein's only hit beyond the 128-target per-window shortlist (292 of 303 retained in a 20,000-protein query).
 - **Fast CPU Contigs, Memory & Repeats:** Query streaming bounds RAM across records (not within one giant chromosome), `-k` caps hits per query record, DNA queries > 12 kb window at 12 kb / 9 kb stride (splitting genes > 1,000 aa across window edges; revcomp parity holds up to 12 kb; proteins align unclipped), and long shared homopolymers (e.g. 60-aa poly-Q) can shadow a single seed anchor.
 - **Multi-Block Sharding (`--fast`):** Target-shuffle invariance is SHA-256 exact for both 1-block and multi-block indexes at matching block layouts; changing block count can vary secondary candidate ranks because base shortlists form per block.
 - **Encoder Training Overlap & Default-Mode Notes:** ProstT5-24L was pretrained on UniRef50 and AlphaFoldDB (identical to Foldseek-ProstT5). Default ProstT5 mode is byte-identical to v0.12.0/v0.12.1 (see [CHANGELOG.md](CHANGELOG.md) for the full v0.12.0 tradeoff history).
@@ -203,7 +202,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.13.0},
+  version = {0.14.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

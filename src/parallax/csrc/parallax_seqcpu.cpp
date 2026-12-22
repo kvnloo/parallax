@@ -1,4 +1,4 @@
-// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v2)
+// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v3)
 // - Portable across Linux x86_64 (runtime CPUID AVX2 dispatch, zero global -mavx2!),
 //   Linux aarch64, and macOS Apple Silicon (exact bit-identical scalar fallback).
 // - Zero heuristics, exact NCBI BLOSUM62 half-bit arithmetic, deterministic tie-breaking.
@@ -9,13 +9,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
 #include <vector>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(PARALLAX_DISABLE_RUNTIME_AVX2)
 #include <immintrin.h>
 #define PARALLAX_X86_RUNTIME_AVX2 1
 #endif
@@ -72,7 +73,7 @@ static const int SHAPE7_OFF[MAX_SHAPES_W7][7] = {
 };
 static const int SHAPE7_SPAN[MAX_SHAPES_W7] = {11, 12, 13, 14, 14, 15, 13, 15};
 
-static constexpr u32 HASH_BITS  = 20;              // 1M buckets -> 4 MB offsets
+static constexpr u32 HASH_BITS = 21;              // 2M buckets -> 8 MB offsets
 static constexpr u32 HASH_SIZE  = (1u << HASH_BITS);
 static constexpr u32 HASH_MASK  = HASH_SIZE - 1u;
 static constexpr u32 BLOOM_BITS = 25;              // 33.5M bits -> 4 MB L3 Bloom filter
@@ -93,10 +94,6 @@ static inline bool extract_key_r11_w7(const u8* rbuf, int pos, int sh, u32& out_
     if ((r0 | r1 | r2 | r3 | r4 | r5 | r6) & 0xF0u) return false;
     out_key = (r0 << 24) | (r1 << 20) | (r2 << 16) | (r3 << 12) | (r4 << 8) | (r5 << 4) | r6;
     return true;
-}
-
-static inline u32 pack_6aa(u8 a0, u8 a1, u8 a2, u8 a3, u8 a4, u8 a5) {
-    return ((u32)a0) | ((u32)a1 << 5) | ((u32)a2 << 10) | ((u32)a3 << 15) | ((u32)a4 << 20) | ((u32)a5 << 25);
 }
 
 // Inline exact ungapped BLOSUM62 X-drop extension from (q_seq[qp], t_seq[tp]) in half-bits.
@@ -142,25 +139,41 @@ static inline int ungapped_xdrop(
     return (total > best_span) ? total : best_span;
 }
 
+static std::atomic<int> g_force_scalar{0};
+
+extern "C" void fast_cpu_set_force_scalar(int enable) {
+    g_force_scalar.store(enable ? 1 : 0, std::memory_order_relaxed);
+}
+
 static inline bool cpu_supports_avx2_runtime() {
+    if (g_force_scalar.load(std::memory_order_relaxed) != 0) return false;
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
-    static const bool supported = (__builtin_cpu_supports("avx2") != 0);
-    return supported;
+    static const bool has_avx2 = ([]() -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    })();
+    return has_avx2;
 #else
     return false;
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 2; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 3; }
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
 // 1. Parallel 1-Pass R11 Weight-7 Prefilter (balanced sensitivity + speed)
 // =============================================================================
+static inline u64 pack_hot_w7(u32 tag11, u8 a0, u8 a1, u8 a2, u8 a3, u8 a4, u8 a5, u8 a6) {
+    u64 c0 = (a0 < 20u) ? a0 : 20u, c1 = (a1 < 20u) ? a1 : 20u, c2 = (a2 < 20u) ? a2 : 20u;
+    u64 c3 = (a3 < 20u) ? a3 : 20u, c4 = (a4 < 20u) ? a4 : 20u, c5 = (a5 < 20u) ? a5 : 20u, c6 = (a6 < 20u) ? a6 : 20u;
+    return ((u64)tag11 << 35) | (c6 << 30) | (c5 << 25) | (c4 << 20) | (c3 << 15) | (c2 << 10) | (c1 << 5) | c0;
+}
+
 extern "C" void fast_cpu_prefilter_r11_w7(
     i64 Nq, const i64* q_offsets, const u8* q_aa_flat, int q_stride,
     i64 Nt, const i64* t_offsets, const u8* t_aa_flat,
-    int n_shapes, int min_ungap, int xdrop, int top_k, int max_bucket_occ,
+    int n_shapes, int min_ungap, int xdrop, int top_k, int s7_min,
     i32* out_t_idx, i16* out_scores, i32* out_qpos, i32* out_tpos, i32* out_counts
 ) {
     if (n_shapes < 1) n_shapes = 1;
@@ -179,10 +192,15 @@ extern "C" void fast_cpu_prefilter_r11_w7(
     #pragma omp parallel for schedule(static)
     for (i64 i = 0; i < total_q_aa; ++i) q_r11[(size_t)i] = aa_to_r11(q_aa_flat[i]);
 
-    struct W7Entry { u32 key; u32 q_idx; u32 q_pos; u32 aa_pack; };
+    // SoA split:
+    //   hot[e]  = 8-byte u64: bits 35..45 = exact 11-bit bijective tag (hv >> 21), bits 0..34 = ALL 7 seed AAs!
+    //             (8 entries per 64-byte cache line; mix_u32 is a bijection so same bucket + same tag11 <=> exact key equality!)
+    //   cold[e] = 8-byte {q_idx, q_pos} — NEVER loaded from DRAM unless both tag11 matches AND seed score passes!
+    struct ColdSeed { u32 q_idx; u32 q_pos; };
     std::vector<std::vector<u32>> h_off(n_shapes, std::vector<u32>(HASH_SIZE + 1, 0));
     std::vector<std::vector<u64>> bloom(n_shapes, std::vector<u64>(1u << (BLOOM_BITS - 6), 0ULL));
-    std::vector<std::vector<W7Entry>> h_ent(n_shapes);
+    std::vector<std::vector<u64>> h_hot(n_shapes);
+    std::vector<std::vector<ColdSeed>> h_cold(n_shapes);
 
     #pragma omp parallel for schedule(static, 1)
     for (int sh = 0; sh < n_shapes; ++sh) {
@@ -212,14 +230,10 @@ extern "C" void fast_cpu_prefilter_r11_w7(
             }
         }
         u32 total = 0;
-        for (u32 b = 0; b < HASH_SIZE; ++b) {
-            h_off[sh][b] = total;
-            u32 c = cnt[b];
-            (void)max_bucket_occ; // Never drop high-occupancy buckets (eliminates non-monotone read-depth cliff)
-            total += c;
-        }
+        for (u32 b = 0; b < HASH_SIZE; ++b) { h_off[sh][b] = total; total += cnt[b]; }
         h_off[sh][HASH_SIZE] = total;
-        h_ent[sh].resize(total);
+        h_hot[sh].resize(total);
+        h_cold[sh].resize(total);
         std::vector<u32> cur(h_off[sh].begin(), h_off[sh].begin() + HASH_SIZE);
         for (i64 qi = 0; qi < Nq; ++qi) {
             i64 qs = q_offsets[qi], qe = q_offsets[qi + 1];
@@ -232,12 +246,12 @@ extern "C" void fast_cpu_prefilter_r11_w7(
                     if (extract_key_r11_w7(qr, p, sh, key)) {
                         u32 hv = mix_u32(key);
                         u32 b = hv & HASH_MASK;
-                        if (h_off[sh][b + 1] > h_off[sh][b]) {
-                            u32 bb = hv & BLOOM_MASK;
-                            bloom[sh][bb >> 6] |= (1ULL << (bb & 63u));
-                            u32 pk = pack_6aa(qa[p+off[0]], qa[p+off[1]], qa[p+off[2]], qa[p+off[3]], qa[p+off[4]], qa[p+off[5]]);
-                            h_ent[sh][cur[b]++] = {key, (u32)qi, (u32)p, pk};
-                        }
+                        u32 tag11 = hv >> HASH_BITS;
+                        u32 bb = hv & BLOOM_MASK;
+                        bloom[sh][bb >> 6] |= (1ULL << (bb & 63u)) | (1ULL << ((hv >> 25) & 63u));
+                        u32 idx_e = cur[b]++;
+                        h_hot[sh][idx_e] = pack_hot_w7(tag11, qa[p+off[0]], qa[p+off[1]], qa[p+off[2]], qa[p+off[3]], qa[p+off[4]], qa[p+off[5]], qa[p+off[6]]);
+                        h_cold[sh][idx_e] = {(u32)qi, (u32)p};
                     }
                 }
             } else {
@@ -250,18 +264,23 @@ extern "C" void fast_cpu_prefilter_r11_w7(
                         u32 key = (r0 << 24) | (r1 << 20) | (r2 << 16) | (r3 << 12) | (r4 << 8) | (r5 << 4) | r6;
                         u32 hv = mix_u32(key);
                         u32 b = hv & HASH_MASK;
-                        if (h_off[sh][b + 1] > h_off[sh][b]) {
-                            u32 bb = hv & BLOOM_MASK;
-                            bloom[sh][bb >> 6] |= (1ULL << (bb & 63u));
-                            int p = f + a * 3;
-                            u32 pk = pack_6aa(qa[p+off[0]*3], qa[p+off[1]*3], qa[p+off[2]*3], qa[p+off[3]*3], qa[p+off[4]*3], qa[p+off[5]*3]);
-                            h_ent[sh][cur[b]++] = {key, (u32)qi, (u32)p, pk};
-                        }
+                        u32 tag11 = hv >> HASH_BITS;
+                        u32 bb = hv & BLOOM_MASK;
+                        bloom[sh][bb >> 6] |= (1ULL << (bb & 63u)) | (1ULL << ((hv >> 25) & 63u));
+                        int p = f + a * 3;
+                        u32 idx_e = cur[b]++;
+                        h_hot[sh][idx_e] = pack_hot_w7(tag11, qa[p+off[0]*3], qa[p+off[1]*3], qa[p+off[2]*3], qa[p+off[3]*3], qa[p+off[4]*3], qa[p+off[5]*3], qa[p+off[6]*3]);
+                        h_cold[sh][idx_e] = {(u32)qi, (u32)p};
                     }
                 }
             }
         }
     }
+
+    int8_t b62_p21[21][21];
+    for (int a = 0; a < 21; ++a)
+        for (int b = 0; b < 21; ++b)
+            b62_p21[a][b] = (a < 20 && b < 20) ? B62_I8[a][b] : (int8_t)-1;
 
     struct Cand { i32 t_idx; i16 score; i32 q_pos; i32 t_pos; };
     auto cmp_cand = [](const Cand& a, const Cand& b) {
@@ -270,12 +289,36 @@ extern "C" void fast_cpu_prefilter_r11_w7(
     };
     std::vector<std::vector<Cand>> global_cands((size_t)Nq);
     for (i64 qi = 0; qi < Nq; ++qi) global_cands[(size_t)qi].reserve((size_t)std::min(top_k, 64));
+    std::vector<i16> kth_thr((size_t)Nq, (i16)min_ungap);
 
+    static constexpr int N_BINS = 64;
+    struct ThrWork {
+        std::vector<i32> seen_t;
+        std::vector<i16> best_s;
+        std::vector<i32> best_qp;
+        std::vector<i32> best_tp;
+        std::vector<u32> touched;
+        std::vector<u8> tr11;
+        struct HitJob { int j; u32 hv; u32 s0; u32 s1; };
+        std::vector<HitJob> hq;
+        std::vector<std::pair<u32, Cand>> bins[N_BINS];
+    };
+    std::vector<ThrWork> twork(n_threads);
+    for (int t = 0; t < n_threads; ++t) {
+        twork[t].seen_t.assign((size_t)Nq, -1);
+        twork[t].best_s.assign((size_t)Nq, 0);
+        twork[t].best_qp.assign((size_t)Nq, 0);
+        twork[t].best_tp.assign((size_t)Nq, 0);
+        twork[t].touched.reserve(128);
+        twork[t].tr11.reserve(2048);
+        twork[t].hq.reserve(512);
+    }
+
+    const bool use_s7 = (s7_min > 0);
     constexpr i64 T_CHUNK = 16384;
-    std::vector<std::vector<std::pair<u32, Cand>>> thr_hits(n_threads);
     for (i64 t_lo = 0; t_lo < Nt; t_lo += T_CHUNK) {
         i64 t_hi = std::min(Nt, t_lo + T_CHUNK);
-        for (int t = 0; t < n_threads; ++t) thr_hits[t].clear();
+        const i16* kth_ptr = kth_thr.data();
 
         #pragma omp parallel
         {
@@ -283,13 +326,15 @@ extern "C" void fast_cpu_prefilter_r11_w7(
 #ifdef _OPENMP
             tid = omp_get_thread_num();
 #endif
-            auto& my_hits = thr_hits[tid];
-            std::vector<i32> seen_t((size_t)Nq, -1);
-            std::vector<i16> best_s((size_t)Nq, 0);
-            std::vector<i32> best_qp((size_t)Nq, 0);
-            std::vector<i32> best_tp((size_t)Nq, 0);
-            std::vector<u32> touched; touched.reserve(128);
-            std::vector<u8> tr11; tr11.reserve(2048);
+            auto& tw = twork[tid];
+            for (int b = 0; b < N_BINS; ++b) tw.bins[b].clear();
+            i32* seen_t = tw.seen_t.data();
+            i16* best_s = tw.best_s.data();
+            i32* best_qp = tw.best_qp.data();
+            i32* best_tp = tw.best_tp.data();
+            auto& touched = tw.touched;
+            auto& tr11 = tw.tr11;
+            auto& hq = tw.hq;
 
             #pragma omp for schedule(dynamic, 128)
             for (i64 ti = t_lo; ti < t_hi; ++ti) {
@@ -308,35 +353,71 @@ extern "C" void fast_cpu_prefilter_r11_w7(
                     int lim = tlen - span + 1;
                     if (lim <= 0) continue;
                     const u32* off_arr = h_off[sh].data();
-                    const W7Entry* ent_arr = h_ent[sh].data();
+                    const u64* hot_arr = h_hot[sh].data();
+                    const ColdSeed* cold_arr = h_cold[sh].data();
                     const u64* bloom_arr = bloom[sh].data();
+
+                    // Stage 1: scan target residues, filter via Bloom, and prefetch off_arr[b] ahead!
+                    hq.clear();
                     for (int j = 0; j < lim; ++j) {
                         u32 key;
                         if (!extract_key_r11_w7(trp, j, sh, key)) continue;
                         u32 hv = mix_u32(key);
                         u32 bb = hv & BLOOM_MASK;
-                        if (((bloom_arr[bb >> 6] >> (bb & 63u)) & 1ULL) == 0ULL) continue;
+                        u64 bm = (1ULL << (bb & 63u)) | (1ULL << ((hv >> 25) & 63u));
+                        if ((bloom_arr[bb >> 6] & bm) != bm) continue;
                         u32 b = hv & HASH_MASK;
+#if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(off_arr + b, 0, 1);
+#endif
+                        hq.push_back({j, hv, b, 0});
+                    }
+                    // Stage 2: resolve bucket bounds [s0, s1) and prefetch hot_arr[s0] ahead!
+                    size_t n_hq = 0;
+                    for (size_t q = 0; q < hq.size(); ++q) {
+                        u32 b = hq[q].s0;
                         u32 s0 = off_arr[b], s1 = off_arr[b + 1];
                         if (s0 == s1) continue;
-                        const int8_t* tb0 = B62_I8[tseq[j + off[0]]];
-                        const int8_t* tb1 = B62_I8[tseq[j + off[1]]];
-                        const int8_t* tb2 = B62_I8[tseq[j + off[2]]];
-                        const int8_t* tb3 = B62_I8[tseq[j + off[3]]];
-                        const int8_t* tb4 = B62_I8[tseq[j + off[4]]];
-                        const int8_t* tb5 = B62_I8[tseq[j + off[5]]];
+#if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(hot_arr + s0, 0, 1);
+#endif
+                        hq[n_hq++] = {hq[q].j, hq[q].hv, s0, s1};
+                    }
+                    // Stage 3: process hot_arr buckets (already prefetched into L1/L2!)
+                    for (size_t q = 0; q < n_hq; ++q) {
+#if defined(__GNUC__) || defined(__clang__)
+                        if (q + 8 < n_hq) __builtin_prefetch(hot_arr + hq[q + 8].s0, 0, 1);
+#endif
+                        int j = hq[q].j;
+                        u32 hv = hq[q].hv;
+                        u32 s0 = hq[q].s0, s1 = hq[q].s1;
+
+                        const u64 tag_shift = (u64)(hv >> HASH_BITS) << 35;
+                        const int8_t* tb0 = b62_p21[(tseq[j + off[0]] < 20u) ? tseq[j + off[0]] : 20u];
+                        const int8_t* tb1 = b62_p21[(tseq[j + off[1]] < 20u) ? tseq[j + off[1]] : 20u];
+                        const int8_t* tb2 = b62_p21[(tseq[j + off[2]] < 20u) ? tseq[j + off[2]] : 20u];
+                        const int8_t* tb3 = b62_p21[(tseq[j + off[3]] < 20u) ? tseq[j + off[3]] : 20u];
+                        const int8_t* tb4 = b62_p21[(tseq[j + off[4]] < 20u) ? tseq[j + off[4]] : 20u];
+                        const int8_t* tb5 = b62_p21[(tseq[j + off[5]] < 20u) ? tseq[j + off[5]] : 20u];
+                        const int8_t* tb6 = b62_p21[(tseq[j + off[6]] < 20u) ? tseq[j + off[6]] : 20u];
+
                         for (u32 e = s0; e < s1; ++e) {
-                            if (ent_arr[e].key != key) continue;
-                            u32 pk = ent_arr[e].aa_pack;
-                            int s6 = tb0[pk & 31u] + tb1[(pk >> 5) & 31u] + tb2[(pk >> 10) & 31u]
-                                   + tb3[(pk >> 15) & 31u] + tb4[(pk >> 20) & 31u] + tb5[(pk >> 25) & 31u];
-                            if (s6 < 16) continue;
-                            u32 qi = ent_arr[e].q_idx;
-                            int qp = (int)ent_arr[e].q_pos;
+                            u64 h = hot_arr[e];
+                            if ((h & ~((1ULL << 35) - 1ULL)) != tag_shift) continue;
+                            int s6 = tb0[h & 31u] + tb1[(h >> 5) & 31u] + tb2[(h >> 10) & 31u]
+                                   + tb3[(h >> 15) & 31u] + tb4[(h >> 20) & 31u] + tb5[(h >> 25) & 31u];
+                            if (use_s7) {
+                                if (s6 + tb6[(h >> 30) & 31u] < s7_min) continue;
+                            } else {
+                                if (s6 < 16) continue;
+                            }
+                            u32 qi = cold_arr[e].q_idx;
+                            int qp = (int)cold_arr[e].q_pos;
                             i64 qs = q_offsets[qi];
                             int qlen = (int)(q_offsets[qi + 1] - qs);
                             int sc = ungapped_xdrop(q_aa_flat + qs, qlen, qp, q_stride, tseq, tlen, j, span, xdrop);
-                            if (sc >= min_ungap) {
+                            i16 thr_q = kth_ptr[qi];
+                            if (sc >= (int)thr_q) {
                                 i16 sc16 = (sc > 32767) ? (i16)32767 : (i16)sc;
                                 if (seen_t[qi] != (i32)ti) {
                                     seen_t[qi] = (i32)ti;
@@ -349,18 +430,28 @@ extern "C" void fast_cpu_prefilter_r11_w7(
                         }
                     }
                 }
-                for (u32 qi : touched) my_hits.push_back({qi, {(i32)ti, best_s[qi], best_qp[qi], best_tp[qi]}});
+                for (u32 qi : touched) {
+                    tw.bins[qi & (N_BINS - 1)].push_back({qi, {(i32)ti, best_s[qi], best_qp[qi], best_tp[qi]}});
+                }
             }
         }
-        for (int t = 0; t < n_threads; ++t)
-            for (const auto& kv : thr_hits[t]) global_cands[kv.first].push_back(kv.second);
-        const size_t prune_lim = (size_t)top_k * 2 + 32;
-        #pragma omp parallel for schedule(dynamic, 64)
-        for (i64 qi = 0; qi < Nq; ++qi) {
-            auto& vec = global_cands[(size_t)qi];
-            if (vec.size() >= prune_lim) {
-                std::nth_element(vec.begin(), vec.begin() + top_k, vec.end(), cmp_cand);
-                vec.resize((size_t)top_k);
+
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int b = 0; b < N_BINS; ++b) {
+            for (int t = 0; t < n_threads; ++t) {
+                for (const auto& kv : twork[t].bins[b]) global_cands[kv.first].push_back(kv.second);
+            }
+            for (i64 qi = b; qi < Nq; qi += N_BINS) {
+                auto& vec = global_cands[(size_t)qi];
+                if ((int)vec.size() >= top_k) {
+                    if ((int)vec.size() > top_k) {
+                        std::nth_element(vec.begin(), vec.begin() + top_k, vec.end(), cmp_cand);
+                        vec.resize((size_t)top_k);
+                    }
+                    i16 min_sc = vec[0].score;
+                    for (int k = 1; k < top_k; ++k) if (vec[(size_t)k].score < min_sc) min_sc = vec[(size_t)k].score;
+                    if (min_sc > kth_thr[(size_t)qi]) kth_thr[(size_t)qi] = min_sc;
+                }
             }
         }
     }
@@ -465,6 +556,191 @@ static inline i32 sw_b62_banded_buf(
     return best;
 }
 
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+// Shift 16 int16 lanes left by k_bytes in {2, 4, 8, 16}, filling low lanes from v_neg!
+__attribute__((target("avx2")))
+static inline __m256i slli_epi16_fill(__m256i x, __m256i v_neg, int k_bytes) {
+    __m256i lo_src = _mm256_permute2x128_si256(v_neg, x, 0x20);
+    if (k_bytes == 2)  return _mm256_alignr_epi8(x, lo_src, 14);
+    if (k_bytes == 4)  return _mm256_alignr_epi8(x, lo_src, 12);
+    if (k_bytes == 8)  return _mm256_alignr_epi8(x, lo_src, 8);
+    return lo_src;
+}
+
+// Runtime-CPUID AVX2 int16 banded frameshift Gotoh SW (pshufb BLOSUM62 + 4-step max-plus prefix scan for E!)
+// 100.000% bit-identical to sw_b62_banded_buf (auto-falls-back to scalar int32 if score >= 28000 or go < ge).
+__attribute__((target("avx2")))
+static inline i32 sw_b62_banded_avx2_buf(
+    const u8* q, int Lq, int q_stride, const u8* t, int Lt,
+    int anchor_qp, int anchor_tp, int half_band,
+    int go, int ge, int fs, int stop_pen,
+    std::vector<i16>& H_ring, std::vector<i16>& F_ring,
+    std::vector<i32>& H_sc, std::vector<i32>& F_sc
+) {
+    if (Lq <= 0 || Lt <= 0) return 0;
+    if (go < ge || go > 4000 || ge < 0 || ge > 500 || fs < 0 || fs > 4000 || stop_pen < -128 || stop_pen > 127) {
+        return sw_b62_banded_buf(q, Lq, q_stride, t, Lt, anchor_qp, anchor_tp, half_band, go, ge, fs, stop_pen, H_sc, F_sc);
+    }
+    const int step = q_stride;
+    int i_lo = std::max(0, anchor_qp - (anchor_tp + half_band) * step - step);
+    int i_hi = std::min(Lq - 1, anchor_qp + (Lt - 1 - anchor_tp + half_band) * step + step);
+    if (i_lo > i_hi) return 0;
+
+    const i16 NEG16 = -20000;
+    size_t need = (size_t)5 * (size_t)Lt;
+    if (H_ring.size() < need) { H_ring.resize(need, 0); F_ring.resize(need, NEG16); }
+    std::fill(H_ring.begin(), H_ring.begin() + need, (i16)0);
+    std::fill(F_ring.begin(), F_ring.begin() + need, NEG16);
+    int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
+
+    const __m256i v_zero = _mm256_setzero_si256();
+    const __m256i v_neg  = _mm256_set1_epi16(NEG16);
+    const __m256i v_go   = _mm256_set1_epi16((i16)go);
+    const __m256i v_ge1  = _mm256_set1_epi16((i16)ge);
+    const __m256i v_ge2  = _mm256_set1_epi16((i16)(2 * ge));
+    const __m256i v_ge4  = _mm256_set1_epi16((i16)(4 * ge));
+    const __m256i v_ge8  = _mm256_set1_epi16((i16)(8 * ge));
+    const __m256i v_fs   = _mm256_set1_epi16((i16)fs);
+    const __m128i v_16   = _mm_set1_epi8(16);
+    const __m128i v_21   = _mm_set1_epi8(21);
+    const __m128i v_15   = _mm_set1_epi8(15);
+    __m256i v_best = v_zero;
+    i32 best_sc = 0;
+
+    for (int i = i_lo; i <= i_hi; ++i) {
+        int diff = i - anchor_qp;
+        int jc = anchor_tp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
+        int jlo = std::max(0, jc - half_band);
+        int jhi = std::min(Lt - 1, jc + half_band);
+        int cur_slot = i % 5;
+        i16* Hc = H_ring.data() + (size_t)cur_slot * (size_t)Lt;
+        i16* Fc = F_ring.data() + (size_t)cur_slot * (size_t)Lt;
+        if (prev_jlo[cur_slot] <= prev_jhi[cur_slot]) {
+            size_t cnt_z = (size_t)(prev_jhi[cur_slot] - prev_jlo[cur_slot] + 1);
+            std::memset(Hc + prev_jlo[cur_slot], 0, cnt_z * sizeof(i16));
+            std::fill(Fc + prev_jlo[cur_slot], Fc + prev_jlo[cur_slot] + cnt_z, NEG16);
+        }
+        prev_jlo[cur_slot] = jlo; prev_jhi[cur_slot] = jhi;
+        if (jlo > jhi) continue;
+
+        u8 qa = q[i];
+        const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
+        const bool q_stop = (qa == 20);
+        const bool has_step = (i - step >= i_lo);
+        const bool has_m2 = (step == 3 && i - 2 >= i_lo);
+        const bool has_m4 = (step == 3 && i - 4 >= i_lo);
+        const i16* Hm_step = has_step ? (H_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
+        const i16* Fm_step = has_step ? (F_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
+        const i16* Hm2 = has_m2 ? (H_ring.data() + (size_t)((i - 2) % 5) * (size_t)Lt) : nullptr;
+        const i16* Hm4 = has_m4 ? (H_ring.data() + (size_t)((i - 4) % 5) * (size_t)Lt) : nullptr;
+
+        int8_t lut_lo[16], lut_hi[16];
+        for (int a = 0; a < 16; ++a) lut_lo[a] = brow ? brow[a] : (int8_t)(q_stop ? stop_pen : -1);
+        for (int a = 0; a < 4; ++a)  lut_hi[a] = brow ? brow[16 + a] : (int8_t)(q_stop ? stop_pen : -1);
+        lut_hi[4] = (int8_t)stop_pen;
+        for (int a = 5; a < 16; ++a) lut_hi[a] = (int8_t)(q_stop ? stop_pen : -1);
+        const __m128i v_lut_lo = _mm_loadu_si128((const __m128i*)lut_lo);
+        const __m128i v_lut_hi = _mm_loadu_si128((const __m128i*)lut_hi);
+
+        i16 E_sc = NEG16;
+        int j = jlo;
+        if (j == 0 && j <= jhi) {
+            u8 ta = t[0];
+            i16 sub = (brow && ta < 20) ? (i16)brow[ta] : (i16)((q_stop || ta == 20) ? stop_pen : -1);
+            i16 diag = sub;
+            if (Hm2) { i16 d2 = (i16)(sub - fs); if (d2 > diag) diag = d2; }
+            if (Hm4) { i16 d4 = (i16)(sub - fs); if (d4 > diag) diag = d4; }
+            i16 f_val = NEG16;
+            if (Hm_step) { i16 fo = (i16)(Hm_step[0] - go), fe = (i16)(Fm_step[0] - ge); f_val = (fo > fe) ? fo : fe; }
+            Fc[0] = f_val;
+            i16 h = diag;
+            if (f_val > h) h = f_val;
+            if (h < 0) h = 0;
+            Hc[0] = h;
+            if ((i32)h > best_sc) best_sc = (i32)h;
+            i16 eo = (i16)(h - go), ee = (i16)(E_sc - ge);
+            E_sc = (eo > ee) ? eo : ee;
+            j = 1;
+        }
+
+        for (; j + 15 <= jhi; j += 16) {
+            __m128i ta_raw = _mm_loadu_si128((const __m128i*)(t + j));
+            __m128i ta_cl  = _mm_min_epu8(ta_raw, v_21);
+            __m128i is_hi  = _mm_cmpgt_epi8(ta_cl, v_15);
+            __m128i s_lo   = _mm_shuffle_epi8(v_lut_lo, ta_cl);
+            __m128i s_hi   = _mm_shuffle_epi8(v_lut_hi, _mm_sub_epi8(ta_cl, v_16));
+            __m128i sub8   = _mm_blendv_epi8(s_lo, s_hi, is_hi);
+            __m256i v_sub  = _mm256_cvtepi8_epi16(sub8);
+
+            __m256i v_prev = Hm_step ? _mm256_loadu_si256((const __m256i*)(Hm_step + j - 1)) : v_zero;
+            __m256i v_diag = _mm256_add_epi16(v_prev, v_sub);
+            if (Hm2) {
+                __m256i v_d2 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(Hm2 + j - 1)), v_sub), v_fs);
+                v_diag = _mm256_max_epi16(v_diag, v_d2);
+            }
+            if (Hm4) {
+                __m256i v_d4 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(Hm4 + j - 1)), v_sub), v_fs);
+                v_diag = _mm256_max_epi16(v_diag, v_d4);
+            }
+
+            __m256i v_F = v_neg;
+            if (Hm_step) {
+                __m256i v_fo = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(Hm_step + j)), v_go);
+                __m256i v_fe = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(Fm_step + j)), v_ge1);
+                v_F = _mm256_max_epi16(v_fo, v_fe);
+            }
+            _mm256_storeu_si256((__m256i*)(Fc + j), v_F);
+
+            __m256i v_hno = _mm256_max_epi16(v_zero, _mm256_max_epi16(v_diag, v_F));
+            __m256i v_S   = _mm256_sub_epi16(v_hno, v_go);
+            __m256i v_ein = _mm256_set1_epi16(E_sc);
+            __m256i v_E   = slli_epi16_fill(v_S, v_ein, 2);
+            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 2), v_ge1));
+            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 4), v_ge2));
+            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 8), v_ge4));
+            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 16), v_ge8));
+
+            __m256i v_h = _mm256_max_epi16(v_hno, v_E);
+            _mm256_storeu_si256((__m256i*)(Hc + j), v_h);
+            v_best = _mm256_max_epi16(v_best, v_h);
+
+            i16 e15 = (i16)_mm256_extract_epi16(v_E, 15);
+            i16 s15 = (i16)_mm256_extract_epi16(v_S, 15);
+            i16 ee15 = (i16)(e15 - ge);
+            E_sc = (s15 > ee15) ? s15 : ee15;
+        }
+
+        i32 E_t = (i32)E_sc;
+        for (; j <= jhi; ++j) {
+            u8 ta = t[j];
+            int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
+            i32 diag = ((Hm_step && j > 0) ? (i32)Hm_step[j - 1] : 0) + sub;
+            if (Hm2) { i32 d2 = ((j > 0) ? (i32)Hm2[j - 1] : 0) + sub - fs; if (d2 > diag) diag = d2; }
+            if (Hm4) { i32 d4 = ((j > 0) ? (i32)Hm4[j - 1] : 0) + sub - fs; if (d4 > diag) diag = d4; }
+            i32 f_val = (i32)NEG16;
+            if (Hm_step) { i32 fo = (i32)Hm_step[j] - go, fe = (i32)Fm_step[j] - ge; f_val = (fo > fe) ? fo : fe; }
+            Fc[j] = (i16)std::max((i32)NEG16, f_val);
+            i32 h = diag;
+            if (E_t > h) h = E_t;
+            if (f_val > h) h = f_val;
+            if (h < 0) h = 0;
+            Hc[j] = (i16)std::min((i32)32000, h);
+            if (h > best_sc) best_sc = h;
+            i32 eo = h - go, ee = E_t - ge;
+            E_t = (eo > ee) ? eo : ee;
+        }
+    }
+
+    i16 btmp[16];
+    _mm256_storeu_si256((__m256i*)btmp, v_best);
+    for (int l = 0; l < 16; ++l) if ((i32)btmp[l] > best_sc) best_sc = (i32)btmp[l];
+    if (best_sc >= 28000) {
+        return sw_b62_banded_buf(q, Lq, q_stride, t, Lt, anchor_qp, anchor_tp, half_band, go, ge, fs, stop_pen, H_sc, F_sc);
+    }
+    return best_sc;
+}
+#endif
+
 extern "C" void fast_cpu_sw_b62_banded_batch(
     i64 P, const i32* pair_q, const i32* pair_t, const i32* pair_qpos, const i32* pair_tpos,
     const i64* q_offsets, const u8* q_aa_flat, int q_stride,
@@ -473,23 +749,262 @@ extern "C" void fast_cpu_sw_b62_banded_batch(
 ) {
     if (P <= 0) return;
     constexpr float HALFBIT_TO_NAT = 0.34657359027997264f;
+    const bool use_avx2 = cpu_supports_avx2_runtime();
     #pragma omp parallel
     {
         std::vector<i32> H_ring, F_ring;
         H_ring.reserve(5 * 2048); F_ring.reserve(5 * 2048);
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+        std::vector<i16> H16, F16;
+        if (use_avx2) { H16.reserve(5 * 2048); F16.reserve(5 * 2048); }
+#endif
         #pragma omp for schedule(dynamic, 32)
         for (i64 k = 0; k < P; ++k) {
             i32 qi = pair_q[k], ti = pair_t[k];
-            i32 sc = sw_b62_banded_buf(
-                q_aa_flat + q_offsets[qi], (int)(q_offsets[qi + 1] - q_offsets[qi]), q_stride,
-                t_aa_flat + t_offsets[ti], (int)(t_offsets[ti + 1] - t_offsets[ti]),
-                (int)pair_qpos[k], (int)pair_tpos[k], half_band,
-                go, ge, fs, stop_pen, H_ring, F_ring
-            );
+            i32 sc;
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+            if (use_avx2) {
+                sc = sw_b62_banded_avx2_buf(
+                    q_aa_flat + q_offsets[qi], (int)(q_offsets[qi + 1] - q_offsets[qi]), q_stride,
+                    t_aa_flat + t_offsets[ti], (int)(t_offsets[ti + 1] - t_offsets[ti]),
+                    (int)pair_qpos[k], (int)pair_tpos[k], half_band,
+                    go, ge, fs, stop_pen, H16, F16, H_ring, F_ring
+                );
+            } else
+#endif
+            {
+                (void)use_avx2;
+                sc = sw_b62_banded_buf(
+                    q_aa_flat + q_offsets[qi], (int)(q_offsets[qi + 1] - q_offsets[qi]), q_stride,
+                    t_aa_flat + t_offsets[ti], (int)(t_offsets[ti + 1] - t_offsets[ti]),
+                    (int)pair_qpos[k], (int)pair_tpos[k], half_band,
+                    go, ge, fs, stop_pen, H_ring, F_ring
+                );
+            }
             out_nats[k] = (float)sc * HALFBIT_TO_NAT;
         }
     }
 }
+
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+// Runtime-CPUID AVX2 int16 forward pass for banded traceback (bit-identical u8 traceback codes to scalar!).
+// Returns true on success (setting out_best, out_bi, out_bj); returns false if saturation (>= 28000) or go < ge -> caller runs exact scalar!
+__attribute__((target("avx2")))
+static inline bool sw_b62_banded_avx2_tb_fill(
+    const u8* q, int Lq, int q_stride, const u8* t, int Lt,
+    int aqp, int atp, int half_band, int i_lo, int i_hi, int BW,
+    int go, int ge, int fs, int stop_pen,
+    std::vector<u8>& tr, std::vector<i16>& H_ring, std::vector<i16>& F_ring,
+    i32& out_best, int& out_bi, int& out_bj
+) {
+    (void)Lq;
+    if (go < ge || go > 4000 || ge < 0 || ge > 500 || fs < 0 || fs > 4000 || stop_pen < -128 || stop_pen > 127) return false;
+    const int step = q_stride;
+    const i16 NEG16 = -20000;
+    size_t need_rf = (size_t)5 * (size_t)Lt;
+    if (H_ring.size() < need_rf) { H_ring.resize(need_rf, 0); F_ring.resize(need_rf, NEG16); }
+    std::fill(H_ring.begin(), H_ring.begin() + need_rf, (i16)0);
+    std::fill(F_ring.begin(), F_ring.begin() + need_rf, NEG16);
+    int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
+
+    const __m256i v_zero = _mm256_setzero_si256();
+    const __m256i v_neg  = _mm256_set1_epi16(NEG16);
+    const __m256i v_go   = _mm256_set1_epi16((i16)go);
+    const __m256i v_ge1  = _mm256_set1_epi16((i16)ge);
+    const __m256i v_ge2  = _mm256_set1_epi16((i16)(2 * ge));
+    const __m256i v_ge4  = _mm256_set1_epi16((i16)(4 * ge));
+    const __m256i v_ge8  = _mm256_set1_epi16((i16)(8 * ge));
+    const __m256i v_fs   = _mm256_set1_epi16((i16)fs);
+    const __m256i v_c1   = _mm256_set1_epi16(1);
+    const __m256i v_c2   = _mm256_set1_epi16(2);
+    const __m256i v_c3   = _mm256_set1_epi16(3);
+    const __m256i v_c4   = _mm256_set1_epi16(4);
+    const __m256i v_c5   = _mm256_set1_epi16(5);
+    const __m256i v_b8   = _mm256_set1_epi16(8);
+    const __m256i v_b16  = _mm256_set1_epi16(16);
+    const __m128i v_16   = _mm_set1_epi8(16);
+    const __m128i v_21   = _mm_set1_epi8(21);
+    const __m128i v_15   = _mm_set1_epi8(15);
+
+    i32 best = 0; int bi = i_lo, bj = 0;
+    __m256i v_best_cur = v_zero;
+
+    for (int i = i_lo; i <= i_hi; ++i) {
+        int diff = i - aqp;
+        int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
+        int j0_band = jc - half_band;
+        int jlo = std::max(0, j0_band);
+        int jhi = std::min(Lt - 1, jc + half_band);
+        int cur_slot = i % 5;
+        i16* Hc = H_ring.data() + (size_t)cur_slot * (size_t)Lt;
+        i16* Fc = F_ring.data() + (size_t)cur_slot * (size_t)Lt;
+        if (prev_jlo[cur_slot] <= prev_jhi[cur_slot]) {
+            size_t cnt_z = (size_t)(prev_jhi[cur_slot] - prev_jlo[cur_slot] + 1);
+            std::memset(Hc + prev_jlo[cur_slot], 0, cnt_z * sizeof(i16));
+            std::fill(Fc + prev_jlo[cur_slot], Fc + prev_jlo[cur_slot] + cnt_z, NEG16);
+        }
+        prev_jlo[cur_slot] = jlo; prev_jhi[cur_slot] = jhi;
+        if (jlo > jhi) continue;
+
+        u8 qa = q[i];
+        const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
+        const bool q_stop = (qa == 20);
+        const bool has_step = (i - step >= i_lo);
+        const bool has_m2 = (step == 3 && i - 2 >= i_lo);
+        const bool has_m4 = (step == 3 && i - 4 >= i_lo);
+        const i16* Hm_step = has_step ? (H_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
+        const i16* Fm_step = has_step ? (F_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
+        const i16* Hm2 = has_m2 ? (H_ring.data() + (size_t)((i - 2) % 5) * (size_t)Lt) : nullptr;
+        const i16* Hm4 = has_m4 ? (H_ring.data() + (size_t)((i - 4) % 5) * (size_t)Lt) : nullptr;
+        u8* trow = tr.data() + (size_t)(i - i_lo) * (size_t)BW;
+
+        int8_t lut_lo[16], lut_hi[16];
+        for (int a = 0; a < 16; ++a) lut_lo[a] = brow ? brow[a] : (int8_t)(q_stop ? stop_pen : -1);
+        for (int a = 0; a < 4; ++a)  lut_hi[a] = brow ? brow[16 + a] : (int8_t)(q_stop ? stop_pen : -1);
+        lut_hi[4] = (int8_t)stop_pen;
+        for (int a = 5; a < 16; ++a) lut_hi[a] = (int8_t)(q_stop ? stop_pen : -1);
+        const __m128i v_lut_lo = _mm_loadu_si128((const __m128i*)lut_lo);
+        const __m128i v_lut_hi = _mm_loadu_si128((const __m128i*)lut_hi);
+
+        i16 E_sc = NEG16; u8 e_ext_sc = 0;
+        int j = jlo;
+        if (j == 0 && j <= jhi) {
+            u8 ta = t[0];
+            i16 sub = (brow && ta < 20) ? (i16)brow[ta] : (i16)((q_stop || ta == 20) ? stop_pen : -1);
+            i16 diag = sub; u8 d_code = 1;
+            if (Hm2) { i16 d2 = (i16)(sub - fs); if (d2 > diag) { diag = d2; d_code = 2; } }
+            if (Hm4) { i16 d4 = (i16)(sub - fs); if (d4 > diag) { diag = d4; d_code = 3; } }
+            i16 f_val = NEG16; u8 f_ext = 0;
+            if (Hm_step) {
+                i16 fo = (i16)(Hm_step[0] - go), fe = (i16)(Fm_step[0] - ge);
+                if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
+            }
+            Fc[0] = f_val;
+            i16 h = 0; u8 h_code = 0;
+            if (diag > h) { h = diag; h_code = d_code; }
+            if (f_val > h) { h = f_val; h_code = 5; }
+            Hc[0] = h;
+            trow[0 - j0_band] = (u8)(h_code | (e_ext_sc << 3) | (f_ext << 4));
+            if ((i32)h > best) { best = (i32)h; bi = i; bj = 0; v_best_cur = _mm256_set1_epi16(h); }
+            i16 eo = (i16)(h - go), ee = (i16)(E_sc - ge);
+            if (ee > eo) { E_sc = ee; e_ext_sc = 1; } else { E_sc = eo; e_ext_sc = 0; }
+            j = 1;
+        }
+
+        for (; j + 15 <= jhi; j += 16) {
+            __m128i ta_raw = _mm_loadu_si128((const __m128i*)(t + j));
+            __m128i ta_cl  = _mm_min_epu8(ta_raw, v_21);
+            __m128i is_hi  = _mm_cmpgt_epi8(ta_cl, v_15);
+            __m128i s_lo   = _mm_shuffle_epi8(v_lut_lo, ta_cl);
+            __m128i s_hi   = _mm_shuffle_epi8(v_lut_hi, _mm_sub_epi8(ta_cl, v_16));
+            __m256i v_sub  = _mm256_cvtepi8_epi16(_mm_blendv_epi8(s_lo, s_hi, is_hi));
+
+            __m256i v_prev = Hm_step ? _mm256_loadu_si256((const __m256i*)(Hm_step + j - 1)) : v_zero;
+            __m256i v_diag = _mm256_add_epi16(v_prev, v_sub);
+            __m256i v_dcode = v_c1;
+            if (Hm2) {
+                __m256i v_d2 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(Hm2 + j - 1)), v_sub), v_fs);
+                __m256i m2 = _mm256_cmpgt_epi16(v_d2, v_diag);
+                v_diag  = _mm256_blendv_epi8(v_diag, v_d2, m2);
+                v_dcode = _mm256_blendv_epi8(v_dcode, v_c2, m2);
+            }
+            if (Hm4) {
+                __m256i v_d4 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(Hm4 + j - 1)), v_sub), v_fs);
+                __m256i m4 = _mm256_cmpgt_epi16(v_d4, v_diag);
+                v_diag  = _mm256_blendv_epi8(v_diag, v_d4, m4);
+                v_dcode = _mm256_blendv_epi8(v_dcode, v_c3, m4);
+            }
+
+            __m256i v_F = v_neg;
+            __m256i v_fext = v_zero;
+            if (Hm_step) {
+                __m256i v_fo = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(Hm_step + j)), v_go);
+                __m256i v_fe = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(Fm_step + j)), v_ge1);
+                __m256i mf = _mm256_cmpgt_epi16(v_fe, v_fo);
+                v_F    = _mm256_blendv_epi8(v_fo, v_fe, mf);
+                v_fext = _mm256_and_si256(mf, v_b16);
+            }
+            _mm256_storeu_si256((__m256i*)(Fc + j), v_F);
+
+            __m256i v_hno = _mm256_max_epi16(v_zero, _mm256_max_epi16(v_diag, v_F));
+            __m256i v_S   = _mm256_sub_epi16(v_hno, v_go);
+            __m256i v_ein = _mm256_set1_epi16(E_sc);
+            __m256i v_E   = slli_epi16_fill(v_S, v_ein, 2);
+            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 2), v_ge1));
+            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 4), v_ge2));
+            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 8), v_ge4));
+            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 16), v_ge8));
+
+            // Exact scalar tie-breaking order: h=0; if (diag>h) h=diag; if (E>h) h=E; if (F>h) h=F!
+            __m256i v_h     = v_zero;
+            __m256i v_hcode = v_zero;
+            __m256i md = _mm256_cmpgt_epi16(v_diag, v_h);
+            v_h     = _mm256_blendv_epi8(v_h, v_diag, md);
+            v_hcode = _mm256_blendv_epi8(v_hcode, v_dcode, md);
+            __m256i me = _mm256_cmpgt_epi16(v_E, v_h);
+            v_h     = _mm256_blendv_epi8(v_h, v_E, me);
+            v_hcode = _mm256_blendv_epi8(v_hcode, v_c4, me);
+            __m256i mfv = _mm256_cmpgt_epi16(v_F, v_h);
+            v_h     = _mm256_blendv_epi8(v_h, v_F, mfv);
+            v_hcode = _mm256_blendv_epi8(v_hcode, v_c5, mfv);
+            _mm256_storeu_si256((__m256i*)(Hc + j), v_h);
+
+            // Exact e_ext[l] = (l==0) ? e_ext_sc : ((E[l-1] - ge > H[l-1] - go) ? 1 : 0)!
+            __m256i v_ee_out = _mm256_sub_epi16(v_E, v_ge1);
+            __m256i v_eo_out = _mm256_sub_epi16(v_h, v_go);
+            __m256i v_eext_out = _mm256_and_si256(_mm256_cmpgt_epi16(v_ee_out, v_eo_out), v_b8);
+            __m256i v_eext = slli_epi16_fill(v_eext_out, _mm256_set1_epi16((i16)(e_ext_sc << 3)), 2);
+
+            __m256i v_code = _mm256_or_si256(v_hcode, _mm256_or_si256(v_eext, v_fext));
+            __m256i v_pk = _mm256_permute4x64_epi64(_mm256_packus_epi16(v_code, v_zero), 0xD8);
+            _mm_storeu_si128((__m128i*)(trow + j - j0_band), _mm256_castsi256_si128(v_pk));
+
+            // Check if any lane beats current best (rare -> branch predictor skips 99% of chunks!)
+            if (!_mm256_testz_si256(_mm256_cmpgt_epi16(v_h, v_best_cur), _mm256_set1_epi16(-1))) {
+                i16 htmp[16];
+                _mm256_storeu_si256((__m256i*)htmp, v_h);
+                for (int l = 0; l < 16; ++l) {
+                    if ((i32)htmp[l] > best) {
+                        best = (i32)htmp[l]; bi = i; bj = j + l;
+                        v_best_cur = _mm256_set1_epi16(htmp[l]);
+                    }
+                }
+            }
+
+            i16 ee15 = (i16)_mm256_extract_epi16(v_ee_out, 15);
+            i16 eo15 = (i16)_mm256_extract_epi16(v_eo_out, 15);
+            if (ee15 > eo15) { E_sc = ee15; e_ext_sc = 1; } else { E_sc = eo15; e_ext_sc = 0; }
+        }
+
+        i32 E_t = (i32)E_sc; u8 e_ext_t = e_ext_sc;
+        for (; j <= jhi; ++j) {
+            u8 ta = t[j];
+            int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
+            i32 diag = ((Hm_step && j > 0) ? (i32)Hm_step[j - 1] : 0) + sub; u8 d_code = 1;
+            if (Hm2) { i32 d2 = ((j > 0) ? (i32)Hm2[j - 1] : 0) + sub - fs; if (d2 > diag) { diag = d2; d_code = 2; } }
+            if (Hm4) { i32 d4 = ((j > 0) ? (i32)Hm4[j - 1] : 0) + sub - fs; if (d4 > diag) { diag = d4; d_code = 3; } }
+            i32 f_val = (i32)NEG16; u8 f_ext = 0;
+            if (Hm_step) {
+                i32 fo = (i32)Hm_step[j] - go, fe = (i32)Fm_step[j] - ge;
+                if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
+            }
+            Fc[j] = (i16)std::max((i32)NEG16, f_val);
+            i32 h = 0; u8 h_code = 0;
+            if (diag > h) { h = diag; h_code = d_code; }
+            if (E_t > h) { h = E_t; h_code = 4; }
+            if (f_val > h) { h = f_val; h_code = 5; }
+            Hc[j] = (i16)std::min((i32)32000, h);
+            trow[j - j0_band] = (u8)(h_code | (e_ext_t << 3) | (f_ext << 4));
+            if (h > best) { best = h; bi = i; bj = j; v_best_cur = _mm256_set1_epi16((i16)std::min((i32)32000, best)); }
+            i32 eo = h - go, ee = E_t - ge;
+            if (ee > eo) { E_t = ee; e_ext_t = 1; } else { E_t = eo; e_ext_t = 0; }
+        }
+    }
+    if (best >= 28000) return false;
+    out_best = best; out_bi = bi; out_bj = bj;
+    return true;
+}
+#endif
 
 extern "C" void fast_cpu_sw_b62_banded_traceback(
     i64 P, const i32* pair_q, const i32* pair_t, const i32* pair_qpos, const i32* pair_tpos,
@@ -501,128 +1016,159 @@ extern "C" void fast_cpu_sw_b62_banded_traceback(
     const int step = q_stride;
     const int NEG = -1000000;
     const int BW = 2 * half_band + 1;
+    const bool use_avx2 = cpu_supports_avx2_runtime();
 
-    #pragma omp parallel for schedule(dynamic, 16)
-    for (i64 k = 0; k < P; ++k) {
-        i32* dst = out_tb + k * 10;
-        i32 qi = pair_q[k], ti = pair_t[k];
-        const u8* q = q_aa_flat + q_offsets[qi];
-        int Lq = (int)(q_offsets[qi + 1] - q_offsets[qi]);
-        const u8* t = t_aa_flat + t_offsets[ti];
-        int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
-        int aqp = (int)pair_qpos[k], atp = (int)pair_tpos[k];
-        if (Lq <= 0 || Lt <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
-        int i_lo = std::max(0, aqp - (atp + half_band) * step - step);
-        int i_hi = std::min(Lq - 1, aqp + (Lt - 1 - atp + half_band) * step + step);
-        int n_rows = i_hi - i_lo + 1;
-        if (n_rows <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
+    #pragma omp parallel
+    {
+        std::vector<u8> tr;
+        std::vector<i32> H_ring, F_ring;
+        tr.reserve(256 * 1024); H_ring.reserve(5 * 2048); F_ring.reserve(5 * 2048);
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+        std::vector<i16> H16, F16;
+        if (use_avx2) { H16.reserve(5 * 2048); F16.reserve(5 * 2048); }
+#endif
+        #pragma omp for schedule(dynamic, 16)
+        for (i64 k = 0; k < P; ++k) {
+            i32* dst = out_tb + k * 10;
+            i32 qi = pair_q[k], ti = pair_t[k];
+            const u8* q = q_aa_flat + q_offsets[qi];
+            int Lq = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+            const u8* t = t_aa_flat + t_offsets[ti];
+            int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
+            int aqp = (int)pair_qpos[k], atp = (int)pair_tpos[k];
+            if (Lq <= 0 || Lt <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
+            int i_lo = std::max(0, aqp - (atp + half_band) * step - step);
+            int i_hi = std::min(Lq - 1, aqp + (Lt - 1 - atp + half_band) * step + step);
+            int n_rows = i_hi - i_lo + 1;
+            if (n_rows <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
 
-        std::vector<u8> tr((size_t)n_rows * (size_t)BW, 0);
-        std::vector<i32> H_ring((size_t)5 * (size_t)Lt, 0);
-        std::vector<i32> F_ring((size_t)5 * (size_t)Lt, NEG);
-        int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
-        i32 best = 0; int bi = i_lo, bj = 0;
+            size_t need_tr = (size_t)n_rows * (size_t)BW;
+            if (tr.size() < need_tr) tr.resize(need_tr, 0);
+            std::memset(tr.data(), 0, need_tr);
 
-        for (int i = i_lo; i <= i_hi; ++i) {
-            int diff = i - aqp;
-            int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
-            int j0_band = jc - half_band;
-            int jlo = std::max(0, j0_band);
-            int jhi = std::min(Lt - 1, jc + half_band);
-            int cur_slot = i % 5;
-            i32* Hc = H_ring.data() + (size_t)cur_slot * (size_t)Lt;
-            i32* Fc = F_ring.data() + (size_t)cur_slot * (size_t)Lt;
-            if (prev_jlo[cur_slot] <= prev_jhi[cur_slot]) {
-                for (int z = prev_jlo[cur_slot]; z <= prev_jhi[cur_slot]; ++z) { Hc[z] = 0; Fc[z] = NEG; }
+            i32 best = 0; int bi = i_lo, bj = 0;
+            bool done_avx2 = false;
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+            if (use_avx2) {
+                done_avx2 = sw_b62_banded_avx2_tb_fill(
+                    q, Lq, q_stride, t, Lt, aqp, atp, half_band, i_lo, i_hi, BW,
+                    go, ge, fs, stop_pen, tr, H16, F16, best, bi, bj
+                );
             }
-            prev_jlo[cur_slot] = jlo; prev_jhi[cur_slot] = jhi;
-            if (jlo > jhi) continue;
+#else
+            (void)use_avx2;
+#endif
+            if (!done_avx2) {
+                if (use_avx2) std::memset(tr.data(), 0, need_tr);
+                size_t need_rf = (size_t)5 * (size_t)Lt;
+                if (H_ring.size() < need_rf) { H_ring.resize(need_rf, 0); F_ring.resize(need_rf, NEG); }
+                std::fill(H_ring.begin(), H_ring.begin() + need_rf, 0);
+                std::fill(F_ring.begin(), F_ring.begin() + need_rf, NEG);
+                int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
+                best = 0; bi = i_lo; bj = 0;
 
-            u8 qa = q[i];
-            const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
-            const bool q_stop = (qa == 20);
-            const bool has_step = (i - step >= i_lo);
-            const bool has_m2 = (step == 3 && i - 2 >= i_lo);
-            const bool has_m4 = (step == 3 && i - 4 >= i_lo);
-            const i32* Hm_step = has_step ? (H_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
-            const i32* Fm_step = has_step ? (F_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
-            const i32* Hm2 = has_m2 ? (H_ring.data() + (size_t)((i - 2) % 5) * (size_t)Lt) : nullptr;
-            const i32* Hm4 = has_m4 ? (H_ring.data() + (size_t)((i - 4) % 5) * (size_t)Lt) : nullptr;
-            u8* trow = tr.data() + (size_t)(i - i_lo) * (size_t)BW;
+                for (int i = i_lo; i <= i_hi; ++i) {
+                    int diff = i - aqp;
+                    int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
+                    int j0_band = jc - half_band;
+                    int jlo = std::max(0, j0_band);
+                    int jhi = std::min(Lt - 1, jc + half_band);
+                    int cur_slot = i % 5;
+                    i32* Hc = H_ring.data() + (size_t)cur_slot * (size_t)Lt;
+                    i32* Fc = F_ring.data() + (size_t)cur_slot * (size_t)Lt;
+                    if (prev_jlo[cur_slot] <= prev_jhi[cur_slot]) {
+                        for (int z = prev_jlo[cur_slot]; z <= prev_jhi[cur_slot]; ++z) { Hc[z] = 0; Fc[z] = NEG; }
+                    }
+                    prev_jlo[cur_slot] = jlo; prev_jhi[cur_slot] = jhi;
+                    if (jlo > jhi) continue;
 
-            i32 E = NEG; u8 e_ext = 0;
-            i32 prev_h_step = (has_step && jlo > 0) ? Hm_step[jlo - 1] : 0;
-            i32 prev_h2 = (has_m2 && jlo > 0) ? Hm2[jlo - 1] : 0;
-            i32 prev_h4 = (has_m4 && jlo > 0) ? Hm4[jlo - 1] : 0;
+                    u8 qa = q[i];
+                    const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
+                    const bool q_stop = (qa == 20);
+                    const bool has_step = (i - step >= i_lo);
+                    const bool has_m2 = (step == 3 && i - 2 >= i_lo);
+                    const bool has_m4 = (step == 3 && i - 4 >= i_lo);
+                    const i32* Hm_step = has_step ? (H_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
+                    const i32* Fm_step = has_step ? (F_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
+                    const i32* Hm2 = has_m2 ? (H_ring.data() + (size_t)((i - 2) % 5) * (size_t)Lt) : nullptr;
+                    const i32* Hm4 = has_m4 ? (H_ring.data() + (size_t)((i - 4) % 5) * (size_t)Lt) : nullptr;
+                    u8* trow = tr.data() + (size_t)(i - i_lo) * (size_t)BW;
 
-            for (int j = jlo; j <= jhi; ++j) {
-                u8 ta = t[j];
-                int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
-                i32 diag = prev_h_step + sub; u8 d_code = 1;
-                if (Hm2) { i32 d2 = prev_h2 + sub - fs; if (d2 > diag) { diag = d2; d_code = 2; } }
-                if (Hm4) { i32 d4 = prev_h4 + sub - fs; if (d4 > diag) { diag = d4; d_code = 3; } }
-                i32 f_val = NEG; u8 f_ext = 0;
-                if (Hm_step) {
-                    i32 fo = Hm_step[j] - go, fe = Fm_step[j] - ge;
-                    if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
+                    i32 E = NEG; u8 e_ext = 0;
+                    i32 prev_h_step = (has_step && jlo > 0) ? Hm_step[jlo - 1] : 0;
+                    i32 prev_h2 = (has_m2 && jlo > 0) ? Hm2[jlo - 1] : 0;
+                    i32 prev_h4 = (has_m4 && jlo > 0) ? Hm4[jlo - 1] : 0;
+
+                    for (int j = jlo; j <= jhi; ++j) {
+                        u8 ta = t[j];
+                        int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
+                        i32 diag = prev_h_step + sub; u8 d_code = 1;
+                        if (Hm2) { i32 d2 = prev_h2 + sub - fs; if (d2 > diag) { diag = d2; d_code = 2; } }
+                        if (Hm4) { i32 d4 = prev_h4 + sub - fs; if (d4 > diag) { diag = d4; d_code = 3; } }
+                        i32 f_val = NEG; u8 f_ext = 0;
+                        if (Hm_step) {
+                            i32 fo = Hm_step[j] - go, fe = Fm_step[j] - ge;
+                            if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
+                        }
+                        Fc[j] = f_val;
+                        i32 h = 0; u8 h_code = 0;
+                        if (diag > h) { h = diag; h_code = d_code; }
+                        if (E > h) { h = E; h_code = 4; }
+                        if (f_val > h) { h = f_val; h_code = 5; }
+                        Hc[j] = h;
+                        trow[j - j0_band] = (u8)(h_code | (e_ext << 3) | (f_ext << 4));
+                        if (h > best) { best = h; bi = i; bj = j; }
+                        i32 eo = h - go, ee = E - ge;
+                        if (ee > eo) { E = ee; e_ext = 1; } else { E = eo; e_ext = 0; }
+                        prev_h_step = Hm_step ? Hm_step[j] : 0;
+                        prev_h2 = Hm2 ? Hm2[j] : 0;
+                        prev_h4 = Hm4 ? Hm4[j] : 0;
+                    }
                 }
-                Fc[j] = f_val;
-                i32 h = 0; u8 h_code = 0;
-                if (diag > h) { h = diag; h_code = d_code; }
-                if (E > h) { h = E; h_code = 4; }
-                if (f_val > h) { h = f_val; h_code = 5; }
-                Hc[j] = h;
-                trow[j - j0_band] = (u8)(h_code | (e_ext << 3) | (f_ext << 4));
-                if (h > best) { best = h; bi = i; bj = j; }
-                i32 eo = h - go, ee = E - ge;
-                if (ee > eo) { E = ee; e_ext = 1; } else { E = eo; e_ext = 0; }
-                prev_h_step = Hm_step ? Hm_step[j] : 0;
-                prev_h2 = Hm2 ? Hm2[j] : 0;
-                prev_h4 = Hm4 ? Hm4[j] : 0;
             }
-        }
-        if (best <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
-        int ci = bi, cj = bj;
-        int q_start = ci, t_start = cj;
-        int alen = 0, n_id = 0, n_mis = 0, n_go = 0, n_fs = 0;
-        int mode = 0;
-        while (ci >= i_lo && cj >= 0) {
-            int diff = ci - aqp;
-            int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
-            int bcol = cj - (jc - half_band);
-            if (bcol < 0 || bcol >= BW) break;
-            u8 code = tr[(size_t)(ci - i_lo) * (size_t)BW + (size_t)bcol];
-            if (mode == 0) {
-                u8 hc = code & 7u;
-                if (hc == 0) break;
-                q_start = ci; t_start = cj;
-                if (hc == 1 || hc == 2 || hc == 3) {
-                    alen++;
-                    if (q[ci] < 20 && q[ci] == t[cj]) n_id++;
-                    else n_mis++;
-                    if (hc == 2) { n_fs++; ci -= 2; }
-                    else if (hc == 3) { n_fs++; ci -= 4; }
-                    else { ci -= step; }
+            if (best <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
+            int ci = bi, cj = bj;
+            int q_start = ci, t_start = cj;
+            int alen = 0, n_id = 0, n_mis = 0, n_go = 0, n_fs = 0;
+            int mode = 0;
+            while (ci >= i_lo && cj >= 0) {
+                int diff = ci - aqp;
+                int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
+                int col = cj - (jc - half_band);
+                if (col < 0 || col >= BW) break;
+                u8 code = tr[(size_t)(ci - i_lo) * (size_t)BW + (size_t)col];
+                if (mode == 0) {
+                    u8 hc = code & 7u;
+                    if (hc == 0) break;
+                    if (hc <= 3) {
+                        q_start = ci; t_start = cj; alen++;
+                        u8 qa_c = q[ci], ta_c = t[cj];
+                        if (qa_c < 20 && ta_c < 20 && qa_c == ta_c) n_id++;
+                        else n_mis++;
+                        if (hc == 2) { n_fs++; ci -= 2; }
+                        else if (hc == 3) { n_fs++; ci -= 4; }
+                        else { ci -= step; }
+                        cj -= 1;
+                    } else if (hc == 4) { n_go++; mode = 1; }
+                    else { n_go++; mode = 2; }
+                } else if (mode == 1) {
+                    q_start = ci; t_start = cj; alen++;
+                    bool ext = ((code >> 3) & 1u) != 0;
                     cj -= 1;
-                } else if (hc == 4) { n_go++; mode = 1; }
-                else { n_go++; mode = 2; }
-            } else if (mode == 1) {
-                q_start = ci; t_start = cj; alen++;
-                bool ext = ((code >> 3) & 1u) != 0;
-                cj -= 1;
-                if (!ext) mode = 0;
-            } else {
-                q_start = ci; t_start = cj; alen++;
-                bool ext = ((code >> 4) & 1u) != 0;
-                ci -= step;
-                if (!ext) mode = 0;
+                    if (!ext) mode = 0;
+                } else {
+                    q_start = ci; t_start = cj; alen++;
+                    bool ext = ((code >> 4) & 1u) != 0;
+                    ci -= step;
+                    if (!ext) mode = 0;
+                }
             }
+            dst[0] = q_start; dst[1] = bi;
+            dst[2] = t_start; dst[3] = bj;
+            dst[4] = alen;    dst[5] = n_id;
+            dst[6] = n_mis;   dst[7] = n_go;
+            dst[8] = n_fs;    dst[9] = best;
         }
-        dst[0] = q_start; dst[1] = bi;
-        dst[2] = t_start; dst[3] = bj;
-        dst[4] = alen;    dst[5] = n_id;
-        dst[6] = n_mis;   dst[7] = n_go;
-        dst[8] = n_fs;    dst[9] = best;
     }
 }
 
@@ -817,5 +1363,203 @@ extern "C" void fast_cpu_sw_b62_batch(
         sc = sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen);
 #endif
         out_nats[k] = (float)sc * HALFBIT_TO_NAT;
+    }
+}
+
+
+// =============================================================================
+// 5. Exact 20-AA Pure-BLOSUM62 Two-Sided MGF Solver (FP64, ~44x less RAM than 3D E_T!)
+//    M_{Q,T}(lam) = pi_Q^T * exp(lam * B62) * pi_T
+//    - Target side stores ONLY pi_T[UT][20] (160 B/target vs 7,040 B/target!).
+//    - Query side batches E_Q[B][G][20] in blocks of <= 2,048 unique queries (<= 14 MB!).
+//    - Strictly convex MGF with M(0)=1 -> check g=0 then 6-step binary search for exact first g with M(g) > 1.0,
+//      followed by exact quadratic log-MGF root matching host_arrays.cpp::evo_mgf_two_sided_cpp!
+// =============================================================================
+static inline double quad_log_mgf_root_fast(
+    double x0, double y0, double x1, double y1, double x2, double y2
+) {
+    double lin = x0 + (-y0 / std::max(1e-15, y1 - y0)) * (x1 - x0);
+    double d01 = x0 - x1, d02 = x0 - x2, d12 = x1 - x2;
+    if (std::fabs(d01) < 1e-12 || std::fabs(d02) < 1e-12 || std::fabs(d12) < 1e-12) return lin;
+    double c0 = y0 / (d01 * d02);
+    double c1 = y1 / ((-d01) * d12);
+    double c2 = y2 / ((-d02) * (-d12));
+    double A = c0 + c1 + c2;
+    double B = -(c0 * (x1 + x2) + c1 * (x0 + x2) + c2 * (x0 + x1));
+    double C = c0 * x1 * x2 + c1 * x0 * x2 + c2 * x0 * x1;
+    if (std::fabs(A) < 1e-12) return lin;
+    double disc = B * B - 4.0 * A * C;
+    if (disc < 0.0) return lin;
+    double sd = std::sqrt(disc);
+    double r1 = (-B + sd) / (2.0 * A);
+    double r2 = (-B - sd) / (2.0 * A);
+    double lo = std::min(x0, x1), hi = std::max(x0, x1);
+    bool ok1 = (r1 >= lo - 1e-9 && r1 <= hi + 1e-9);
+    bool ok2 = (r2 >= lo - 1e-9 && r2 <= hi + 1e-9);
+    if (ok1 && ok2) return (std::fabs(r1 - lin) <= std::fabs(r2 - lin)) ? r1 : r2;
+    if (ok1) return r1;
+    if (ok2) return r2;
+    return lin;
+}
+
+extern "C" void fast_cpu_b62_mgf_two_sided(
+    i64 P, i64 UQ, i64 UT, int G,
+    const i64* pair_q_inv, const i64* pair_t_inv,
+    const i32* uq_idx, const i32* uq_off, const i32* uq_len,
+    const i64* q_offsets, const u8* q_aa_flat,
+    const i64* uniq_t, const i64* t_offsets, const u8* t_aa_flat,
+    const double* b62, const double* aa_bg,
+    const double* lam_grid, double lam_ref, double lam0, int is_protein,
+    float* out
+) {
+    if (P <= 0 || G <= 0) return;
+
+    // Constant exp(lam_g * B62[b, a]) table: G * 20 * 20 * 8 B (~140 KB, 100% L2-resident!)
+    std::vector<double> Eb((size_t)G * 20 * 20, 0.0);
+    for (int g = 0; g < G; ++g) {
+        const double lg = lam_grid[g];
+        for (int b = 0; b < 20; ++b) {
+            for (int a = 0; a < 20; ++a) {
+                double v = lg * b62[b * 20 + a];
+                if (v > 25.0) v = 25.0;
+                Eb[((size_t)g * 20 + b) * 20 + a] = std::exp(v);
+            }
+        }
+    }
+
+    // Step 1: Compact target AA frequency vectors PI_T[UT][20] (160 B/target — 44x smaller than 3D E_T!)
+    std::vector<double> PI_T((size_t)UT * 20, 0.0);
+    #pragma omp parallel for schedule(static)
+    for (i64 u = 0; u < UT; ++u) {
+        const i64 ti = uniq_t[u];
+        const i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
+        double cnt[20] = {};
+        double n_v = 0.0;
+        for (i64 j = ts; j < te; ++j) {
+            const int ta = t_aa_flat[j];
+            if (ta < 20) { cnt[ta] += 1.0; n_v += 1.0; }
+        }
+        double* dst = PI_T.data() + (size_t)u * 20;
+        if (n_v <= 0.0) {
+            for (int b = 0; b < 20; ++b) dst[b] = aa_bg[b];
+        } else {
+            const double st = std::sqrt(std::max(1.0, n_v));
+            const double bt = st / (n_v + st);
+            const double inv_n = (1.0 - bt) / n_v;
+            for (int b = 0; b < 20; ++b) dst[b] = inv_n * cnt[b] + bt * aa_bg[b];
+        }
+    }
+
+    // Step 2: Compact query AA frequency vectors PI_Q[UQ][20]
+    std::vector<double> PI_Q((size_t)UQ * 20, 0.0);
+    std::vector<u8> Q_OK((size_t)UQ, 0);
+    #pragma omp parallel for schedule(static)
+    for (i64 uq = 0; uq < UQ; ++uq) {
+        const i64 qs = q_offsets[uq_idx[uq]] + uq_off[uq];
+        const i64 Lq = uq_len[uq];
+        if (Lq <= 0) continue;
+        double q_cnt[20] = {};
+        double n_q = 0.0;
+        for (i64 i = 0; i < Lq; ++i) {
+            const int a = q_aa_flat[qs + i];
+            if (a < 20) { q_cnt[a] += 1.0; n_q += 1.0; }
+        }
+        if (n_q <= 0.0) continue;
+        const double l_eff_q = is_protein ? n_q : (n_q / 3.0);
+        const double sq = std::sqrt(std::max(1.0, l_eff_q));
+        const double bq = sq / (l_eff_q + sq);
+        const double ombq = 1.0 - bq;
+        double* dst = PI_Q.data() + (size_t)uq * 20;
+        for (int a = 0; a < 20; ++a) dst[a] = ombq * (q_cnt[a] / n_q) + bq * aa_bg[a];
+        Q_OK[uq] = 1;
+    }
+
+    // Group pairs by uq chunk (at most 2,048 unique queries active at once -> E_Q <= 14 MB!)
+    static constexpr i64 Q_BLK = 2048;
+    const i64 n_qblks = (UQ + Q_BLK - 1) / Q_BLK;
+    std::vector<i64> blk_cnt((size_t)n_qblks + 1, 0);
+    for (i64 k = 0; k < P; ++k) blk_cnt[(size_t)(pair_q_inv[k] / Q_BLK) + 1]++;
+    for (i64 b = 0; b < n_qblks; ++b) blk_cnt[(size_t)b + 1] += blk_cnt[(size_t)b];
+    std::vector<i64> blk_cur = blk_cnt;
+    std::vector<i64> pair_order((size_t)P);
+    for (i64 k = 0; k < P; ++k) {
+        i64 b = pair_q_inv[k] / Q_BLK;
+        pair_order[(size_t)blk_cur[(size_t)b]++] = k;
+    }
+
+    std::vector<double> E_Q;
+    for (i64 qb = 0; qb < n_qblks; ++qb) {
+        const i64 p0 = blk_cnt[(size_t)qb], p1 = blk_cnt[(size_t)qb + 1];
+        if (p0 >= p1) continue;
+        const i64 q0 = qb * Q_BLK;
+        const i64 q_cnt_b = std::min(Q_BLK, UQ - q0);
+        E_Q.resize((size_t)q_cnt_b * (size_t)G * 20);
+
+        // E_Q[local_uq, g, b] = sum_a PI_Q[uq, a] * Eb[g, b, a]
+        #pragma omp parallel for schedule(static)
+        for (i64 luq = 0; luq < q_cnt_b; ++luq) {
+            const i64 uq = q0 + luq;
+            if (!Q_OK[(size_t)uq]) continue;
+            const double* piq = PI_Q.data() + (size_t)uq * 20;
+            double* dst_q = E_Q.data() + (size_t)luq * (size_t)G * 20;
+            for (int g = 0; g < G; ++g) {
+                const double* ebg = Eb.data() + (size_t)g * 400;
+                double* acc = dst_q + (size_t)g * 20;
+                for (int b = 0; b < 20; ++b) {
+                    const double* row = ebg + (size_t)b * 20;
+                    double s = 0.0;
+                    for (int a = 0; a < 20; ++a) s += piq[a] * row[a];
+                    acc[b] = s;
+                }
+            }
+        }
+
+        auto eval_m = [&](const double* eq_base, const double* pit, int g) -> double {
+            const double* eqg = eq_base + (size_t)g * 20;
+            double s = 0.0;
+            for (int b = 0; b < 20; ++b) s += eqg[b] * pit[b];
+            return s;
+        };
+
+        // Exact 6-step convex binary search for the unique crossing M(g) > 1.0!
+        #pragma omp parallel for schedule(static)
+        for (i64 idx = p0; idx < p1; ++idx) {
+            const i64 k = pair_order[(size_t)idx];
+            const i64 uq = pair_q_inv[k];
+            if (!Q_OK[(size_t)uq]) { out[k] = (float)lam0; continue; }
+            const double* eq_base = E_Q.data() + (size_t)(uq - q0) * (size_t)G * 20;
+            const double* pit = PI_T.data() + (size_t)pair_t_inv[k] * 20;
+
+            double m0 = eval_m(eq_base, pit, 0);
+            double lam_star = lam_grid[G - 1];
+            if (m0 > 1.0) {
+                lam_star = lam_grid[0] * 0.5;
+            } else {
+                // Binary search smallest g in [1..G-1] with M(g) > 1.0 (strictly convex MGF with M(0)=1, M(g0)<=1!)
+                int lo = 1, hi = G;
+                while (lo < hi) {
+                    int mid = (lo + hi) >> 1;
+                    if (eval_m(eq_base, pit, mid) > 1.0) hi = mid;
+                    else lo = mid + 1;
+                }
+                if (lo < G) {
+                    int g = lo;
+                    double prev_m = eval_m(eq_base, pit, g - 1);
+                    double s = eval_m(eq_base, pit, g);
+                    const double y0 = std::log(std::max(prev_m, 1e-15));
+                    const double y1 = std::log(std::max(s, 1e-15));
+                    if (g + 1 < G) {
+                        double s2 = eval_m(eq_base, pit, g + 1);
+                        lam_star = quad_log_mgf_root_fast(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g + 1], std::log(std::max(s2, 1e-15)));
+                    } else if (g - 2 >= 0) {
+                        double sm = eval_m(eq_base, pit, g - 2);
+                        lam_star = quad_log_mgf_root_fast(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g - 2], std::log(std::max(sm, 1e-15)));
+                    } else {
+                        lam_star = lam_grid[g - 1] + (-y0 / std::max(1e-15, y1 - y0)) * (lam_grid[g] - lam_grid[g - 1]);
+                    }
+                }
+            }
+            out[k] = (float)(lam0 * std::max(0.05, lam_star / lam_ref));
+        }
     }
 }
