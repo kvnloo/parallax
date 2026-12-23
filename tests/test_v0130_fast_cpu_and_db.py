@@ -1364,3 +1364,60 @@ print(peak[1] - peak[0])
     # 16,000 strands * 3,000 slots * 14 bytes = 641 MB when every slot is written.
     grew = float(r.stdout.split()[-1])
     assert grew < 64.0, f"raising max_target_seqs from 1 to 500 grew peak RSS by {grew:.0f} MB"
+
+
+def test_dense_prefilter_selection_with_zero_rows_and_ka_gate(tmp_path):
+    """Packed pref_k > top_k selection keeps top_k and KA-gated hits across zero-count rows."""
+    from parallax import fast_cpu as fc
+
+    rng = np.random.default_rng(29)
+    aa = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
+    motif = np.array(list("AEILVKRSTNDPQG"))
+    strong = np.concatenate([motif, rng.choice(aa, 30)])
+    t_seqs = [
+        "".join(np.concatenate([strong, rng.choice(aa, 16)])) if i < 4 else
+        "".join(np.concatenate([motif, rng.choice(aa, 46)])) if i < 8 else
+        "".join(rng.choice(aa, 60))
+        for i in range(12)
+    ]
+    # Interleave zero-hit queries (q0, q2) with dense (q1: 8 cands, q3: 4 cands) and sparse (q4: 1 cand).
+    solo = "".join(rng.choice(aa, 60))
+    t_fa2 = tmp_path / "t2.faa"
+    t_fa2.write_text("".join(f">t{i}\n{s}\n" for i, s in enumerate(t_seqs)) + f">t12\n{solo}\n")
+    db2 = tmp_path / "db2"
+    fc.makedb_aa_only(str(t_fa2), str(db2), quiet=True)
+
+    q_seqs = [
+        "".join(rng.choice(aa, 60)),
+        "".join(np.concatenate([strong, rng.choice(aa, 16)])),
+        "".join(rng.choice(aa, 60)),
+        "".join(np.concatenate([motif, rng.choice(aa, 46)])),
+        solo,
+    ]
+    q_fa = tmp_path / "q.faa"
+    q_fa.write_text("".join(f">q{i}\n{s}\n" for i, s in enumerate(q_seqs)))
+
+    out_dense = tmp_path / "dense.tsv"
+    out_ref = tmp_path / "ref.tsv"
+    out_fast = tmp_path / "fastpath.tsv"
+    out_empty = tmp_path / "empty.tsv"
+
+    # pref_k=8 > top_k=2: q1 has 4 strong targets (> top_k=2), all 4 must survive via KA gate.
+    fc.fast_search(str(q_fa), str(db2), str(out_dense), mode="blastp", evalue=1e-2, max_target_seqs=8, top_k=2, quiet=True)
+    # pref_k=8 == top_k=8: keeps all packed candidates directly.
+    fc.fast_search(str(q_fa), str(db2), str(out_ref), mode="blastp", evalue=1e-2, max_target_seqs=8, top_k=8, quiet=True)
+    # pref_k=20 > top_k=10 but max(out_c) <= 10: exercises the out_c.max() <= top_k fast path.
+    fc.fast_search(str(q_fa), str(db2), str(out_fast), mode="blastp", evalue=1e-2, max_target_seqs=20, top_k=10, quiet=True)
+    # top_k=0 with very strict evalue on moderate-only query: exercises len(pq) == 0 early continue.
+    q_mod = tmp_path / "q_mod.faa"
+    q_mod.write_text(f">qm\n{q_seqs[3]}\n")
+    fc.fast_search(str(q_mod), str(db2), str(out_empty), mode="blastp", evalue=1e-100, max_target_seqs=8, top_k=0, quiet=True)
+
+    rows_dense = [ln.split("\t")[:2] for ln in out_dense.read_text().splitlines() if ln]
+    rows_ref = [ln.split("\t")[:2] for ln in out_ref.read_text().splitlines() if ln]
+    q1_dense = sorted(t for q, t in rows_dense if q == "q1" and t in {"t0", "t1", "t2", "t3"})
+    assert q1_dense == ["t0", "t1", "t2", "t3"], f"KA gate dropped strong hits beyond top_k=2: {rows_dense}"
+    assert [t for q, t in rows_dense if q in {"q0", "q2"}] == []
+    assert [t for q, t in rows_dense if q == "q4"] == ["t12"]
+    assert out_ref.read_text() == out_fast.read_text()
+    assert out_empty.read_text() == ""

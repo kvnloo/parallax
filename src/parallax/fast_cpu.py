@@ -676,14 +676,30 @@ def _search_chunk(
 
         # Select top `top_k` candidates per strand PLUS any rank `>= top_k` passing exact KA ungapped E-value gate!
         # Kernel rows are packed back to back: row i holds out_c[i] candidates, best first.
-        pq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)
         pt, pqp, ptp = out_t[:n_cand], out_qp[:n_cand], out_tp[:n_cand]
-        if pref_k > top_k:
-            rk = np.arange(n_cand) - np.repeat(np.cumsum(out_c, dtype=np.int64) - out_c, out_c)
-            keep = (rk < top_k) | (out_s[:n_cand] >= s_ungap_ext_q[strand_to_q][pq])
-            pq, pt, pqp, ptp = pq[keep], pt[keep], pqp[keep], ptp[keep]
+        if pref_k > top_k and int(out_c.max()) > top_k:
+            thr_s = s_ungap_ext_q[strand_to_q]
+            if int(thr_s.min()) >= -32768 and int(thr_s.max()) <= 32767:
+                thr_s = thr_s.astype(np.int16)
+            keep = out_s[:n_cand] >= np.repeat(thr_s, out_c)
+            del out_s
+            rk_dtype = np.int32 if n_cand <= 0x7FFFFFFF else np.int64
+            rk = np.arange(n_cand, dtype=rk_dtype)
+            rk -= np.repeat(np.cumsum(out_c, dtype=rk_dtype) - out_c, out_c)
+            keep |= rk < top_k
+            del rk
+            pq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)[keep]
+            pt = pt[keep]
+            del out_t
+            pqp = pqp[keep]
+            del out_qp
+            ptp = ptp[keep]
+            del out_tp, keep
             if len(pq) == 0:
                 continue
+        else:
+            del out_s
+            pq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)
         ql_full = (q_offsets[pq + 1] - q_offsets[pq]).astype(np.int32)
         tl_full = (t_offsets[pt + 1] - t_offsets[pt]).astype(np.int32)
         half_w = (tl_full + FAST_HALF_BAND) * q_stride
