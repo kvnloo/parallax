@@ -710,7 +710,7 @@ def test_v0140_seqcpu_abi_v3_mgf_parity_and_unrelated_blocks_guard(tmp_path):
     from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 5
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 6
 
     # 1. Pure-BLOSUM62 20-AA MGF exact parity vs host_arrays::evo_mgf_two_sided_cpp!
     ha = fc._load_host_arrays_lib()
@@ -970,7 +970,7 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 5
+    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 6
 
     # 1. AVX2 vs scalar bit-exactness with tight, exact, loose, and disabled (0) stop_scores
     rng = np.random.default_rng(202612)
@@ -1074,7 +1074,7 @@ def test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance(tmp_path):
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == 5
+    assert lib.parallax_seqcpu_abi_version() == 6
     assert fc.FAST_N_SHAPES == 6
     assert fc.FAST_DIAG_WIN == 48
 
@@ -1148,7 +1148,7 @@ def test_v0150_compact_address_regimes_spill_and_direct_c_guards():
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 5
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 6
     ptr = fc._ptr
 
     t_aa = np.array([7, 9, 10, 17, 4, 18, 19, 8, 14, 2, 3, 11, 13, 15, 16, 0, 5, 12, 1, 6], dtype=np.uint8)
@@ -1195,7 +1195,7 @@ def test_v0150_compact_address_regimes_spill_and_direct_c_guards():
         otp_sp = np.empty(Nq_sp, dtype=np.int32)
         oc_sp = np.empty(Nq_sp, dtype=np.int32)
         lib.fast_cpu_prefilter_r11_w7(Nq_sp, ptr(qo_big), ptr(q_big), 1, 1, ptr(t_off), ptr(t_aa), 1, 20, 16, 1, 48, ptr(ot_sp), ptr(os_sp), ptr(oqp_sp), ptr(otp_sp), ptr(oc_sp))
-        assert oc_sp[n_short] == 1 and ot_sp[n_short] == 0 and oqp_sp[n_short] == plant_pos and os_sp[n_short] >= 50
+        assert oc_sp[n_short] == 1 and oc_sp.sum() == 1 and ot_sp[0] == 0 and oqp_sp[0] == plant_pos and os_sp[0] >= 50
 
 
 def test_v0150_dtab_shrink_back_after_high_cardinality_target():
@@ -1241,7 +1241,8 @@ def test_v0150_dtab_shrink_back_after_high_cardinality_target():
     ota = np.empty(Nqa, dtype=np.int32); osa = np.empty(Nqa, dtype=np.int16)
     oqpa = np.empty(Nqa, dtype=np.int32); otpa = np.empty(Nqa, dtype=np.int32); oca = np.empty(Nqa, dtype=np.int32)
     lib.fast_cpu_prefilter_r11_w7(Nqa, ptr(qa_off), ptr(qa_flat), 1, 1, ptr(ta_off), ptr(t_ev), 1, 28, 16, 1, 48, ptr(ota), ptr(osa), ptr(oqpa), ptr(otpa), ptr(oca))
-    assert oca[Nqa - 1] == 1 and ota[Nqa - 1] == 0 and osa[Nqa - 1] >= 50, "Live 2-hit entry did not survive dead-entry eviction rehash!"
+    last_a = int(oca.sum()) - 1
+    assert oca[Nqa - 1] == 1 and ota[last_a] == 0 and osa[last_a] >= 50, "Live 2-hit entry did not survive dead-entry eviction rehash!"
 
     # Part B: High-cardinality poly-G peak VmHWM bound in a fresh subprocess (measures peak inside C++ call before local twork frees!).
     # Pre-fix 7aff9893 grows > 75 MB VmHWM delta across 4 threads on 1,200 x 40-G queries vs 16 x 400-G targets;
@@ -1282,10 +1283,84 @@ h0 = _hwm()
 lib.fast_cpu_prefilter_r11_w7(Nq, ptr(q_off), ptr(q_aa), 1, len(t_parts), ptr(t_off), ptr(t_aa), 1, 20, 16, 2, 48, ptr(ot), ptr(os_), ptr(oqp), ptr(otp), ptr(oc))
 h1 = _hwm()
 assert oc[0] == 2 and os_[0] >= 50
-assert oc[n_pg] == 1 and ot[n_pg * 2] == 16 and os_[n_pg * 2] >= 50
+last = int(oc.sum()) - 1
+assert oc[n_pg] == 1 and ot[last] == 16 and os_[last] >= 50
 print(f"HWM_DELTA={{h1 - h0:.1f}}")
 """
         env_sub = dict(os.environ, OMP_NUM_THREADS="4", MALLOC_ARENA_MAX="4")
         r = subprocess.run([sys.executable, "-c", sub_code], env=env_sub, capture_output=True, text=True, check=True)
         delta_mb = float([l.split("=")[1] for l in r.stdout.splitlines() if l.startswith("HWM_DELTA=")][-1])
         assert delta_mb < 35.0, f"Poly-G peak VmHWM grew by {delta_mb:.1f} MB (expected < 35 MB with eviction+shrink)!"
+
+
+def test_prefilter_rows_are_packed_and_unused_slots_stay_untouched():
+    """Row i starts at sum(out_counts[:i]); slots past the last candidate are never written."""
+    from parallax import fast_cpu as fc
+
+    lib = fc._load_seqcpu_lib()
+    ptr = fc._ptr
+    rng = np.random.default_rng(7)
+    fam_a, fam_b, junk = (rng.integers(0, 20, n).astype(np.uint8) for n in (60, 60, 60))
+    # Targets 0, 2, 4 carry fam_a at falling lengths, 1 and 3 carry fam_b; junk matches nothing.
+    t_seqs = [fam_a, fam_b, fam_a[:45], fam_b[:45], fam_a[:30]]
+    q_seqs = [junk, fam_a, junk[::-1].copy(), fam_b, junk]
+
+    def _flat(seqs):
+        return np.concatenate(seqs), np.cumsum([0] + [len(s) for s in seqs], dtype=np.int64)
+
+    t_aa, t_off = _flat(t_seqs)
+    q_aa, q_off = _flat(q_seqs)
+    for cap, want_t in ((8, [0, 2, 4, 1, 3]), (2, [0, 2, 1, 3]), (1, [0, 1])):
+        slots = len(q_seqs) * cap
+        out_t, out_qp, out_tp = (np.full(slots, -77, dtype=np.int32) for _ in range(3))
+        out_s = np.full(slots, -77, dtype=np.int16)
+        out_c = np.empty(len(q_seqs), dtype=np.int32)
+        lib.fast_cpu_prefilter_r11_w7(
+            len(q_seqs), ptr(q_off), ptr(q_aa), 1, len(t_seqs), ptr(t_off), ptr(t_aa),
+            fc.FAST_N_SHAPES, fc.FAST_MIN_UNGAP, fc.FAST_XDROP, cap, fc.FAST_DIAG_WIN,
+            ptr(out_t), ptr(out_s), ptr(out_qp), ptr(out_tp), ptr(out_c),
+        )
+        assert out_c.tolist() == [0, min(cap, 3), 0, min(cap, 2), 0]
+        n = int(out_c.sum())
+        assert out_t[:n].tolist() == want_t
+        assert (out_s[:n] >= fc.FAST_MIN_UNGAP).all()
+        for a in (out_t, out_s, out_qp, out_tp):
+            assert (a[n:] == -77).all()
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").is_file(), reason="needs /proc VmHWM")
+def test_short_read_batch_memory_does_not_scale_with_max_target_seqs(tmp_path):
+    """Peak RSS follows the candidates found, not n_strands * max_target_seqs."""
+    import subprocess
+    import sys
+    from parallax import fast_cpu as fc
+
+    rng = np.random.default_rng(11)
+    acgt = np.array(list("ACGT"))
+    gene = "".join(rng.choice(acgt, 900))
+    reads = ["".join(rng.choice(acgt, 90)) for _ in range(8000)]
+    reads[4000] = gene[300:450]
+    (tmp_path / "q.fna").write_text("".join(f">r{i}\n{s}\n" for i, s in enumerate(reads)))
+    (tmp_path / "s.fna").write_text(f">gene\n{gene}\n")
+    code = """
+import re, sys
+from parallax import fast_cpu as fc
+hwm = lambda: int(re.search(r"VmHWM:\\s+(\\d+)", open("/proc/self/status").read())[1]) / 1024
+q, s, out = sys.argv[1:]
+peak = []
+for k in (1, 500):
+    fc.fast_tblastx(q, s, f"{out}.{k}", evalue=1e-3, max_target_seqs=k, quiet=True)
+    peak.append(hwm())
+print(peak[1] - peak[0])
+"""
+    env = dict(os.environ, OMP_NUM_THREADS="2", PYTHONPATH=str(Path(fc.__file__).resolve().parents[1]))
+    out = tmp_path / "out.tsv"
+    r = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "q.fna"), str(tmp_path / "s.fna"), str(out)],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert Path(f"{out}.1").read_text() == Path(f"{out}.500").read_text()
+    assert Path(f"{out}.500").read_text().startswith("r4000\tgene\t")
+    # 16,000 strands * 3,000 slots * 14 bytes = 641 MB when every slot is written.
+    grew = float(r.stdout.split()[-1])
+    assert grew < 64.0, f"raising max_target_seqs from 1 to 500 grew peak RSS by {grew:.0f} MB"

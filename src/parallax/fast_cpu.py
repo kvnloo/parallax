@@ -29,7 +29,7 @@ import numpy as np
 
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 5
+SEQCPU_ABI_VERSION = 6
 FAST_GO = 11
 FAST_GE = 1
 FAST_FS = 15
@@ -670,26 +670,20 @@ def _search_chunk(
         )
         t_pref += time.perf_counter() - tp0
 
-        if int(out_c.sum()) == 0:
+        n_cand = int(out_c.sum())
+        if n_cand == 0:
             continue
 
         # Select top `top_k` candidates per strand PLUS any rank `>= top_k` passing exact KA ungapped E-value gate!
-        rk = np.arange(pref_k, dtype=np.int32)[None, :]
-        valid_c = rk < out_c[:, None]
+        # Kernel rows are packed back to back: row i holds out_c[i] candidates, best first.
+        pq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)
+        pt, pqp, ptp = out_t[:n_cand], out_qp[:n_cand], out_tp[:n_cand]
         if pref_k > top_k:
-            sc_2d = out_s.reshape(Ns, pref_k)
-            ext_thr = s_ungap_ext_q[strand_to_q][:, None]
-            keep_mask = valid_c & ((rk < top_k) | (sc_2d >= ext_thr))
-        else:
-            keep_mask = valid_c
-
-        c_kept = keep_mask.sum(axis=1).astype(np.int32)
-        if int(c_kept.sum()) == 0:
-            continue
-        pq = np.repeat(np.arange(Ns, dtype=np.int32), c_kept)
-        pt = np.ascontiguousarray(out_t.reshape(Ns, pref_k)[keep_mask], dtype=np.int32)
-        pqp = np.ascontiguousarray(out_qp.reshape(Ns, pref_k)[keep_mask], dtype=np.int32)
-        ptp = np.ascontiguousarray(out_tp.reshape(Ns, pref_k)[keep_mask], dtype=np.int32)
+            rk = np.arange(n_cand) - np.repeat(np.cumsum(out_c, dtype=np.int64) - out_c, out_c)
+            keep = (rk < top_k) | (out_s[:n_cand] >= s_ungap_ext_q[strand_to_q][pq])
+            pq, pt, pqp, ptp = pq[keep], pt[keep], pqp[keep], ptp[keep]
+            if len(pq) == 0:
+                continue
         ql_full = (q_offsets[pq + 1] - q_offsets[pq]).astype(np.int32)
         tl_full = (t_offsets[pt + 1] - t_offsets[pt]).astype(np.int32)
         half_w = (tl_full + FAST_HALF_BAND) * q_stride
@@ -1439,10 +1433,7 @@ def calibrate_fast_b62(
                 _ptr(out_t), _ptr(out_s), _ptr(out_qp), _ptr(out_tp), _ptr(out_c),
             )
             spq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)
-            mask = np.arange(FAST_TOP_K, dtype=np.int32)[None, :] < out_c[:, None]
-            spt = np.ascontiguousarray(out_t.reshape(Ns, FAST_TOP_K)[mask], dtype=np.int32)
-            spqp = np.ascontiguousarray(out_qp.reshape(Ns, FAST_TOP_K)[mask], dtype=np.int32)
-            sptp = np.ascontiguousarray(out_tp.reshape(Ns, FAST_TOP_K)[mask], dtype=np.int32)
+            spt, spqp, sptp = out_t[:len(spq)], out_qp[:len(spq)], out_tp[:len(spq)]
             spo = np.zeros(len(spq), dtype=np.int32)
             spl = np.ascontiguousarray((q_off[spq + 1] - q_off[spq]).astype(np.int32))
             ssc_f = np.empty(len(spq), dtype=np.float32)
