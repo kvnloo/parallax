@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.15.1] - 2026-12-23
+
+### `--fast` CPU Performance & Memory (ABI v6 — 100% Bit-Exact to v0.15.0, Zero Regressions Across All 334 Metrics)
+- **Community PR #25 (`@kvnloo`, ABI v6):** Packs prefilter output rows contiguously back-to-back so peak memory tracks surviving candidates rather than `N_strands * max_target_seqs`, cutting sparse-query and `tblastx` allocation overhead dramatically (`SEQCPU_ABI_VERSION = 6`).
+- **Clipped-window banded DP & checkpoint traceback (`src/parallax/csrc/parallax_seqcpu.cpp`, -112 net lines):** Replaces full-sequence banded scratch arrays and 8 legacy pre-reserve/limit constants with tight anchor-clipped window-prefix DP and checkpoint traceback.
+- **Flat-array post-Layer-3 sorting, lazy traceback streaming & phase-lifetime buffer releases (`src/parallax/fast_cpu.py`):** Flattens unique `(qi, ti)` winners into dense 1D arrays ranked via `_select_traceback_order`, streams traceback rows lazily via `memoryview` + `struct.iter_unpack("=10i", tb_out)`, and releases dead phase temporaries and `t_aa` immediately after their last native read.
+- **Streaming unsigned `uint8` index writer (`src/parallax/fast_cpu.py`):** Streams `t_aa.npy` v1.0 64-byte-aligned blocks directly in `makedb_aa_only` with 128 KiB buffering (`buffering=1 << 17`), failing loudly on truncated writes and cutting 558k Swiss-Prot `makedb --fast` wall time **34.5%** (7.53 -> 4.93 s) and peak RAM **33.4%** (731.3 -> 487.2 MB) at identical `.pxdb` bytes.
+- **Matched same-host benchmarks (10× interleaved medians vs v0.15.0; 3× incumbents; `-e 1e-3 -k 500`, `MALLOC_ARENA_MAX=4`):**
+  - 32t 4-task mean wall **7.04 -> 5.66 s (-19.6%)**, peak RAM **588.1 -> 510.9 MB (-13.1%)**; *Sulfolobus* **13.74 -> 10.79 s (-21.5%)** & **824.5 -> 645.9 MB (-21.7%)**.
+  - 8t (3× matched): *Sulfolobus* **43.06 -> 32.41 s (-24.7%, 1.07× faster than DIAMOND 2.2.9 `--sensitive` 34.69 s)**; 300 bp **7.58 -> 6.11 s (-19.3%)**.
+  - Default-glibc / `-e 10` / short reads / poly-G: `-e 10` default glibc **789.1 -> 647.0 MB (-18.0%)** & **8.18 -> 6.63 s**; `-e 1e-3` default glibc *Sulfolobus* **930.9 -> 714.6 MB (-23.2%)**; 33,333 × 150 bp clean **-818 to -826 MB**, 5% poly-G **-539 to -745 MB**, 20% poly-G **-328 to -778 MB**; disjoint `lowcomp` **0.857 -> 0.677 s** & **228.0 -> 225.9 MB**.
+- **Tests:** Preserves all PR #25 packed-row ABI v6 tests, adds `test_v0151_window_prefix_banded_replay_parity` (including isolated 2-nt frameshift check), `test_v0151_flat_rows_multi_window_ties_and_outfmt16`, and `test_v0151_index_bytes_npy_alignment_binary_and_rollback`, and tightens `test_v0150_dtab_shrink_back_after_high_cardinality_target` VmHWM bound to < 28 MB.
+
 ## [0.15.0] - 2026-12-22
 
 ### Added

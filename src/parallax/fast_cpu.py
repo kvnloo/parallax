@@ -3,7 +3,7 @@
 - Imports strictly Python stdlib + numpy + ctypes (zero torch, transformers, or numba).
 - Reuses `t_aa.npy` directly from any full ProstT5 `.pxdb` index with zero rebuild, or builds
   lightweight `aa_only` `.pxdb` indexes (~1.08 B/res, ~220 MB for Swiss-Prot in seconds).
-- Portable C++/OpenMP native engine (`libparallax_seqcpu`, ABI v4): runtime CPUID AVX2 Farrar
+- Portable C++/OpenMP native engine (`libparallax_seqcpu`, ABI v6): runtime CPUID AVX2 Farrar
   16-wide striped SW on x86_64 with exact bit-identical scalar fallback on ARM64 / non-AVX2 hosts.
 - Bounded query-chunk streaming + overlapping windowing for long contigs/chromosomes.
 - Exact two-sided symmetric BLOSUM62 Layer-2 MGF (`libparallax_arrays`, `has_rvq=0`) plus
@@ -19,6 +19,7 @@ import math
 import os
 import secrets
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -308,11 +309,16 @@ def makedb_aa_only(
     """Build a lightweight, target-order-invariant `aa_only` `.pxdb` index in pure CPU (~1.08 B/res)."""
     t0 = time.perf_counter()
     # Read & validate all input sequences BEFORE modifying any existing index directory!
-    items: list[tuple[bytes, int, str, np.ndarray]] = []
+    from itertools import accumulate
+
+    # The uint8 lookup is also a byte translation table. Keep each payload
+    # as bytes for both the digest and the eventual file, without an array per item.
+    table = _AA_ASCII_LUT.tobytes()
+    items: list[tuple[bytes, int, str, bytes]] = []
     for name, seq in iter_sequences_fast(fasta_path, strict_format=True):
-        arr = _protein_str_to_u8(seq)
-        h = hashlib.blake2b(arr.tobytes(), digest_size=8).digest()
-        items.append((h, len(arr), name, arr))
+        data = seq.encode("ascii", "replace").translate(table)
+        h = hashlib.blake2b(data, digest_size=8).digest()
+        items.append((h, len(data), name, data))
 
     out = Path(out_dir)
     if (out / "blocks").exists() and not (out / "manifest.json").is_file():
@@ -353,15 +359,17 @@ def makedb_aa_only(
             bdir = stage / "blocks" / f"b{n_blocks:04d}"
             bdir.mkdir(parents=True, exist_ok=True)
             n_b = len(sub)
-            offsets = np.zeros(n_b + 1, dtype=np.int64)
-            for i, x in enumerate(sub):
-                offsets[i + 1] = offsets[i] + x[1]
-            t_aa = np.empty(int(offsets[-1]), dtype=np.uint8)
-            for i, x in enumerate(sub):
-                if x[1] > 0:
-                    t_aa[offsets[i]:offsets[i + 1]] = x[3]
+            ends = accumulate((x[1] for x in sub), initial=0)
+            offsets = np.fromiter(ends, dtype=np.int64, count=n_b + 1)
             np.save(bdir / "t_offsets.npy", offsets)
-            np.save(bdir / "t_aa.npy", t_aa)
+            # The NPY payload is a single contiguous vector. Write its pieces
+            # with no separators instead of allocating and copying a whole block.
+            with (bdir / "t_aa.npy").open("wb", buffering=1 << 17) as fp:
+                np.lib.format.write_array_header_1_0(fp, {
+                    "descr": np.dtype(np.uint8).str, "fortran_order": False,
+                    "shape": (int(offsets[-1]),),
+                })
+                fp.writelines(x[3] for x in sub)
             (bdir / "names.txt").write_text("\n".join(x[2] for x in sub) + ("\n" if sub else ""))
             (bdir / "block_meta.json").write_text(json.dumps({
                 "block_id": n_blocks, "n_targets": n_b, "total_aa": int(offsets[-1]), "mode": "aa_only",
@@ -654,6 +662,7 @@ def _search_chunk(
         t_names = (bdir / "names.txt").read_text().splitlines()
         Nt = len(t_names)
         if Nt == 0 or Ns == 0:
+            del t_aa
             continue
 
         tp0 = time.perf_counter()
@@ -672,6 +681,7 @@ def _search_chunk(
 
         n_cand = int(out_c.sum())
         if n_cand == 0:
+            del out_t, out_s, out_qp, out_tp, out_c, t_aa
             continue
 
         # Select top `top_k` candidates per strand PLUS any rank `>= top_k` passing exact KA ungapped E-value gate!
@@ -689,6 +699,7 @@ def _search_chunk(
             keep |= rk < top_k
             del rk
             pq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)[keep]
+            del out_c
             pt = pt[keep]
             del out_t
             pqp = pqp[keep]
@@ -696,16 +707,19 @@ def _search_chunk(
             ptp = ptp[keep]
             del out_tp, keep
             if len(pq) == 0:
+                del pq, pt, pqp, ptp, t_aa
                 continue
         else:
             del out_s
             pq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)
+            del out_c, out_t, out_qp, out_tp
         ql_full = (q_offsets[pq + 1] - q_offsets[pq]).astype(np.int32)
         tl_full = (t_offsets[pt + 1] - t_offsets[pt]).astype(np.int32)
         half_w = (tl_full + FAST_HALF_BAND) * q_stride
         p_qoff = np.ascontiguousarray(np.where(ql_full > 2 * half_w + 64, np.maximum(0, pqp - half_w), 0), dtype=np.int32)
         p_qend = np.where(ql_full > 2 * half_w + 64, np.minimum(ql_full, pqp + half_w), ql_full).astype(np.int32)
         p_qlen = np.ascontiguousarray(p_qend - p_qoff, dtype=np.int32)
+        del ql_full, half_w, p_qend
         n_dp_total += len(pq)
 
         td0 = time.perf_counter()
@@ -723,10 +737,13 @@ def _search_chunk(
             q_lens_aa[strand_to_q[pq]], tl_full.astype(np.float64),
             float(idx.total_aa), idx.total_targets, K0, h_ent, is_prot,
         )
+        del tl_full
         nom_ev = _clamped_exp_ev(K0 * p_areas, 1.25 * lam0 * sc_fwd.astype(np.float64))
         nom_idx = np.nonzero(nom_ev <= max(10.0, evalue * 100.0))[0]
+        del nom_ev
         if len(nom_idx) == 0:
             t_ev += time.perf_counter() - te0
+            del pq, pt, pqp, ptp, p_qoff, p_qlen, sc_fwd, p_areas, nom_idx, t_aa
             continue
 
         s_pq = np.ascontiguousarray(pq[nom_idx], dtype=np.int32)
@@ -734,6 +751,7 @@ def _search_chunk(
         s_po = np.ascontiguousarray(p_qoff[nom_idx], dtype=np.int32)
         s_pl = np.ascontiguousarray(p_qlen[nom_idx], dtype=np.int32)
         s_sc = sc_fwd[nom_idx]
+        del pq, pt, p_qoff, p_qlen, sc_fwd
 
         lam_ratio = _solve_b62_mgf_ratio_cpp(s_pq, s_pt, s_po, s_pl, q_offsets, q_aa_flat, t_offsets, t_aa, is_prot)
         ex_l2 = lam0 * lam_ratio.astype(np.float64) * s_sc.astype(np.float64)
@@ -741,6 +759,7 @@ def _search_chunk(
         keep2 = np.nonzero(ev_l2 <= evalue)[0]
         if len(keep2) == 0:
             t_ev += time.perf_counter() - te0
+            del s_pq, s_pt, s_po, s_pl, s_sc, pqp, ptp, p_areas, nom_idx, lam_ratio, ex_l2, ev_l2, t_aa
             continue
 
         k_pq = np.ascontiguousarray(s_pq[keep2], dtype=np.int32)
@@ -756,6 +775,7 @@ def _search_chunk(
         inv_ln2 = 1.0 / math.log(2.0)
         k_ev_l2 = ev_l2[keep2]
         k_bits_l2 = np.maximum(0.0, (ex_l2[keep2] - log_k0) * inv_ln2)
+        del s_pq, s_pt, s_po, s_pl, s_sc, pqp, ptp, p_areas, nom_idx, lam_ratio, ex_l2, ev_l2
         best_qt: dict[tuple[int, int], tuple[float, float, int]] = {}
 
         _ln2 = math.log(2.0)
@@ -766,6 +786,7 @@ def _search_chunk(
         k_mu_rev = np.log(np.maximum(1.0, K_rev * k_q_lens * k_t_lens)) / max(0.05, lam_rev)
         k_eff_lam = lam0 * k_lr
         k_scale = K0 * k_ar
+        del k_q_lens, k_t_lens, k_lr, k_ar
 
         def _compute_stop_scores(
             w_idx: np.ndarray,
@@ -902,46 +923,65 @@ def _search_chunk(
 
         t_ev += time.perf_counter() - te0
         if not best_qt:
+            del t_aa
             continue
 
         tb0 = time.perf_counter()
-        surv_items = sorted(best_qt.items(), key=lambda kv: (kv[0][0], kv[1][0], -kv[1][1], kv[0][1]))
-        capped_items = []
-        q_cnt = np.zeros(n_q, dtype=np.int32)
-        cap_lim = max_target_seqs if not allow_multi_target_per_window else max(max_target_seqs, Nt)
-        for kv in surv_items:
-            qi = kv[0][0]
-            if q_cnt[qi] < cap_lim:
-                q_cnt[qi] += 1
-                capped_items.append(kv)
+        n_surv = len(best_qt)
+        f_qi = np.empty(n_surv, dtype=np.int32)
+        f_ti = np.empty(n_surv, dtype=np.int32)
+        f_ev = np.empty(n_surv, dtype=np.float64)
+        f_bits = np.empty(n_surv, dtype=np.float64)
+        f_k = np.empty(n_surv, dtype=np.int64)
+        for s_i, ((qi_v, ti_v), (ev_v, bs_v, idx_p)) in enumerate(best_qt.items()):
+            f_qi[s_i] = qi_v
+            f_ti[s_i] = ti_v
+            f_ev[s_i] = ev_v
+            f_bits[s_i] = bs_v
+            f_k[s_i] = idx_p
+        best_qt.clear()
 
-        M = len(capped_items)
-        sel_k = np.fromiter((kv[1][2] for kv in capped_items), dtype=np.int64, count=M)
+        cap_lim = max_target_seqs if not allow_multi_target_per_window else max(max_target_seqs, Nt)
+        sel = _select_traceback_order(f_qi, f_ti, f_ev, f_bits, cap_lim)
+        M = len(sel)
+        if M == 0:
+            del f_qi, f_ti, f_ev, f_bits, f_k, sel, t_aa
+            t_tb += time.perf_counter() - tb0
+            continue
+
+        tb_qi = f_qi[sel]
+        tb_pt = np.ascontiguousarray(f_ti[sel], dtype=np.int32)
+        tb_ev = f_ev[sel]
+        tb_bs = f_bits[sel]
+        sel_k = f_k[sel]
+        del f_qi, f_ti, f_ev, f_bits, f_k, sel
+
         tb_pq = np.ascontiguousarray(k_pq[sel_k], dtype=np.int32)
-        tb_pt = np.fromiter((kv[0][1] for kv in capped_items), dtype=np.int32, count=M)
         tb_qp = np.ascontiguousarray(k_qp[sel_k], dtype=np.int32)
         tb_tp = np.ascontiguousarray(k_tp[sel_k], dtype=np.int32)
+        del sel_k
         tb_out = np.empty(M * 10, dtype=np.int32)
         lib.fast_cpu_sw_b62_banded_traceback(
             M, _ptr(tb_pq), _ptr(tb_pt), _ptr(tb_qp), _ptr(tb_tp), _ptr(q_offsets), _ptr(q_aa_flat), q_stride,
             _ptr(t_offsets), _ptr(t_aa), FAST_HALF_BAND,
             FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN, _ptr(tb_out),
         )
-        tb_rows = tb_out.reshape(M, 10).tolist()
-        tb_pq_list = tb_pq.tolist()
+        # Final native reader is synchronous; formatting needs only t_offsets and t_names.
+        del t_aa
         t_tb += time.perf_counter() - tb0
 
         is_default_cols = (cols == _DEFAULT_OUTFMT)
         sw_list = strand_wstart.tolist()
         we_list = strand_wend.tolist()
         rc_list = strand_is_rc.tolist()
+        tb_iter = struct.iter_unpack("=10i", memoryview(tb_out))
 
         if is_default_cols:
-            for m_i, ((qi, ti), (ev_v, bs_v, _)) in enumerate(capped_items):
-                qs0, qe0, ts0, te0_t, alen, n_id, n_mis, n_go, _, _ = tb_rows[m_i]
+            for qi, ti, ev_v, bs_v, si, (qs0, qe0, ts0, te0_t, alen, n_id, n_mis, n_go, _, _) in zip(
+                tb_qi.tolist(), tb_pt.tolist(), tb_ev.tolist(), tb_bs.tolist(), tb_pq.tolist(), tb_iter
+            ):
                 if alen <= 0:
                     continue
-                si = tb_pq_list[m_i]
                 ws = sw_list[si]
                 if is_prot:
                     qstart = ws + qs0 + 1
@@ -965,11 +1005,11 @@ def _search_chunk(
                     line = f"{q_names[qi]}\t{tn}\t{100.0 * n_id / alen:.2f}\t{alen}\t{n_mis}\t{n_go}\t{qstart}\t{qend}\t{ts0 + 1}\t{te0_t + 1}\t{ev_v:.2e}\t{bs_v:.1f}\n"
                     best_per_qt_all[qi][tn] = (ev_v, bs_v, line)
         else:
-            for m_i, ((qi, ti), (ev_v, bs_v, _)) in enumerate(capped_items):
-                qs0, qe0, ts0, te0_t, alen, n_id, n_mis, n_go, n_fs, _ = tb_rows[m_i]
+            for qi, ti, ev_v, bs_v, si, (qs0, qe0, ts0, te0_t, alen, n_id, n_mis, n_go, n_fs, _) in zip(
+                tb_qi.tolist(), tb_pt.tolist(), tb_ev.tolist(), tb_bs.tolist(), tb_pq.tolist(), tb_iter
+            ):
                 if alen <= 0:
                     continue
-                si = tb_pq_list[m_i]
                 pident = 100.0 * n_id / alen
                 tlen_aa = int(t_offsets[ti + 1] - t_offsets[ti])
                 ws = sw_list[si]; we = we_list[si]
@@ -1000,6 +1040,7 @@ def _search_chunk(
                 prev_h = best_per_qt_all[qi].get(tn)
                 if prev_h is None or ev_v < prev_h[0] or (ev_v == prev_h[0] and bs_v > prev_h[1]):
                     best_per_qt_all[qi][tn] = (ev_v, bs_v, line)
+        del tb_iter, tb_out, tb_qi, tb_pt, tb_ev, tb_bs, tb_pq, tb_qp, tb_tp
 
     per_q_hits: list[list[tuple]] = []
     for qi in range(n_q):
@@ -1009,6 +1050,27 @@ def _search_chunk(
         per_q_hits.append(hs[:cap])
 
     return per_q_hits, {"t_pref": t_pref, "t_dp": t_dp, "t_ev": t_ev, "t_tb": t_tb, "n_dp": n_dp_total, "n_surv": n_surv_total}
+
+
+def _select_traceback_order(
+    f_qi: np.ndarray,
+    f_ti: np.ndarray,
+    f_ev: np.ndarray,
+    f_bits: np.ndarray,
+    cap_lim: int,
+) -> np.ndarray:
+    """Rank unique (qi, ti) winners by (qi, ev, -bits, ti) and keep <= cap_lim per query."""
+    n = len(f_qi)
+    if n == 0 or cap_lim <= 0:
+        return np.empty(0, dtype=np.int64)
+    order = np.lexsort((f_ti, -f_bits, f_ev, f_qi))
+    s_qi = f_qi[order]
+    starts = np.empty(n, dtype=bool)
+    starts[0] = True
+    starts[1:] = s_qi[1:] != s_qi[:-1]
+    pos = np.arange(n, dtype=np.int64)
+    run_start = np.maximum.accumulate(np.where(starts, pos, 0))
+    return order[(pos - run_start) < cap_lim]
 
 
 def fast_search(

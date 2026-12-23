@@ -1245,8 +1245,8 @@ def test_v0150_dtab_shrink_back_after_high_cardinality_target():
     assert oca[Nqa - 1] == 1 and ota[last_a] == 0 and osa[last_a] >= 50, "Live 2-hit entry did not survive dead-entry eviction rehash!"
 
     # Part B: High-cardinality poly-G peak VmHWM bound in a fresh subprocess (measures peak inside C++ call before local twork frees!).
-    # Pre-fix 7aff9893 grows > 75 MB VmHWM delta across 4 threads on 1,200 x 40-G queries vs 16 x 400-G targets;
-    # monotonic dead-entry eviction + post-target shrink-back keeps VmHWM growth < 30 MB!
+    # Pre-fix 7aff9893 grows ~35-38 MB VmHWM delta on 1,200 x 40-G queries vs 16 x 400-G targets;
+    # monotonic dead-entry eviction + post-target shrink-back keeps VmHWM growth ~16-23 MB (< 28 MB)!
     if Path("/proc/self/status").is_file():
         lib_so = str(Path(lib._name))
         src_dir = str(Path(fc.__file__).resolve().parents[1])
@@ -1290,7 +1290,7 @@ print(f"HWM_DELTA={{h1 - h0:.1f}}")
         env_sub = dict(os.environ, OMP_NUM_THREADS="4", MALLOC_ARENA_MAX="4")
         r = subprocess.run([sys.executable, "-c", sub_code], env=env_sub, capture_output=True, text=True, check=True)
         delta_mb = float([l.split("=")[1] for l in r.stdout.splitlines() if l.startswith("HWM_DELTA=")][-1])
-        assert delta_mb < 35.0, f"Poly-G peak VmHWM grew by {delta_mb:.1f} MB (expected < 35 MB with eviction+shrink)!"
+        assert delta_mb < 28.0, f"Poly-G peak VmHWM grew by {delta_mb:.1f} MB (expected < 28 MB with eviction+shrink)!"
 
 
 def test_prefilter_rows_are_packed_and_unused_slots_stay_untouched():
@@ -1421,3 +1421,182 @@ def test_dense_prefilter_selection_with_zero_rows_and_ka_gate(tmp_path):
     assert [t for q, t in rows_dense if q == "q4"] == ["t12"]
     assert out_ref.read_text() == out_fast.read_text()
     assert out_empty.read_text() == ""
+
+
+def test_v0151_window_prefix_banded_replay_parity():
+    """v0.15.1 (Win #5): Mutant-killing AVX2 vs scalar parity for clipped-window banded DP & checkpoint traceback across saturation, frameshifts 2/3/4, stops, go<ge, empty/1-aa, out-of-grid anchors, multi-block checkpoints, and stale scratch."""
+    import numpy as np
+    from parallax import fast_cpu as fc
+
+    lib = fc._load_seqcpu_lib()
+    ptr = fc._ptr
+    rng = np.random.default_rng(2026151)
+
+    pairs = []
+    # Exact int16 saturation ramp (2978, 2979, 2980 W's -> 32758, 32769, 32780 crossing int16 cap!)
+    for L in (2978, 2979, 2980):
+        w = np.full(L, 18, dtype=np.uint8)
+        pairs.append((w, w, 1, 0, 0, 11, 1, 15, -4))
+    # Empty, 1-aa, and out-of-grid anchors
+    pairs.append((np.empty(0, dtype=np.uint8), np.array([5, 6, 7], dtype=np.uint8), 1, 0, 0, 11, 1, 15, -4))
+    pairs.append((np.array([18], dtype=np.uint8), np.array([18], dtype=np.uint8), 1, 0, 0, 11, 1, 15, -4))
+    pairs.append((np.array([1, 2, 3, 4, 5, 6, 7, 8], dtype=np.uint8), np.array([1, 2, 3, 4, 5, 6, 7, 8], dtype=np.uint8), 1, 999, 999, 11, 1, 15, -4))
+    # Multi-block checkpoints (>300 AA) with stops, X, go < ge, and stride-3 frameshifts (2/3/4 nt jumps)!
+    for stride in (1, 3):
+        for go, ge in ((11, 1), (4, 9)):
+            t_s = rng.integers(0, 22, size=340, dtype=np.uint8)
+            if stride == 1:
+                q_s = t_s.copy()
+                q_s[100:105] = 20
+                pairs.append((q_s, t_s, 1, 160, 160, go, ge, 15, -4))
+            else:
+                q_s = rng.integers(0, 22, size=340 * 3 + 20, dtype=np.uint8)
+                for k in range(80): q_s[k * 3] = t_s[k]
+                for k in range(80, 160): q_s[k * 3 + 1] = t_s[k]
+                for k in range(160, 240): q_s[k * 3 + 2] = t_s[k]
+                for k in range(240, 320): q_s[k * 3] = t_s[k]
+                q_s[120 * 3 + 1] = 20
+                pairs.append((q_s, t_s, 3, 240, 80, go, ge, 15, -4))
+    # Stale scratch poisoning: short pair immediately after huge 2980-AA pair!
+    pairs.append((np.array([18, 19, 4, 5, 6, 7], dtype=np.uint8), np.array([18, 19, 4, 5, 6, 7], dtype=np.uint8), 1, 2, 2, 11, 1, 15, -4))
+
+    for idx, (q, t, stride, qp, tp_a, go, ge, fs, sp) in enumerate(pairs):
+        qo = np.array([0, len(q)], dtype=np.int64)
+        to = np.array([0, len(t)], dtype=np.int64)
+        pq = np.array([0], dtype=np.int32); pt = np.array([0], dtype=np.int32)
+        qpa = np.array([qp], dtype=np.int32); tpa = np.array([tp_a], dtype=np.int32)
+        sc_a = np.empty(1, dtype=np.float32); sc_s = np.empty(1, dtype=np.float32)
+        tb_a = np.full(10, -777, dtype=np.int32); tb_s = np.full(10, -777, dtype=np.int32)
+        try:
+            lib.fast_cpu_set_force_scalar(0)
+            lib.fast_cpu_sw_b62_banded_batch(1, ptr(pq), ptr(pt), ptr(qpa), ptr(tpa), ptr(qo), ptr(q), stride, ptr(to), ptr(t), 64, go, ge, fs, sp, ptr(sc_a))
+            lib.fast_cpu_sw_b62_banded_traceback(1, ptr(pq), ptr(pt), ptr(qpa), ptr(tpa), ptr(qo), ptr(q), stride, ptr(to), ptr(t), 64, go, ge, fs, sp, ptr(tb_a))
+            lib.fast_cpu_set_force_scalar(1)
+            lib.fast_cpu_sw_b62_banded_batch(1, ptr(pq), ptr(pt), ptr(qpa), ptr(tpa), ptr(qo), ptr(q), stride, ptr(to), ptr(t), 64, go, ge, fs, sp, ptr(sc_s))
+            lib.fast_cpu_sw_b62_banded_traceback(1, ptr(pq), ptr(pt), ptr(qpa), ptr(tpa), ptr(qo), ptr(q), stride, ptr(to), ptr(t), 64, go, ge, fs, sp, ptr(tb_s))
+        finally:
+            lib.fast_cpu_set_force_scalar(0)
+        assert float(sc_a[0]) == float(sc_s[0]), f"DP score mismatch on case {idx}: avx2={sc_a[0]} vs scalar={sc_s[0]}"
+        assert np.array_equal(tb_a, tb_s), f"TB mismatch on case {idx}: avx2={tb_a} vs scalar={tb_s}"
+
+    # Explicit isolated 2-nt frameshift check (single deletion -> +2 nt jump in stride-3 query!):
+    # 20 W's (18, B62=11) in frame 0 followed by 20 Y's (19, B62=7) shifted by +2 nt (frame 2):
+    # Without 2-nt frameshift, max score is 220; with exact 2-nt frameshift (-15), score == 20*11 + 20*7 - 15 = 345, alen == 40, n_fs == 1!
+    t_fs2 = np.array([18] * 20 + [19] * 20, dtype=np.uint8)
+    q_fs2 = np.full(140, 21, dtype=np.uint8)
+    for k in range(20): q_fs2[k * 3] = 18
+    for k in range(20): q_fs2[59 + k * 3] = 19
+    qo2 = np.array([0, len(q_fs2)], dtype=np.int64); to2 = np.array([0, len(t_fs2)], dtype=np.int64)
+    pq2 = np.array([0], dtype=np.int32); pt2 = np.array([0], dtype=np.int32)
+    qpa2 = np.array([30], dtype=np.int32); tpa2 = np.array([10], dtype=np.int32)
+    sc2 = np.empty(1, dtype=np.float32); tb2 = np.empty(10, dtype=np.int32)
+    lib.fast_cpu_sw_b62_banded_batch(1, ptr(pq2), ptr(pt2), ptr(qpa2), ptr(tpa2), ptr(qo2), ptr(q_fs2), 3, ptr(to2), ptr(t_fs2), 64, 11, 1, 15, -4, ptr(sc2))
+    lib.fast_cpu_sw_b62_banded_traceback(1, ptr(pq2), ptr(pt2), ptr(qpa2), ptr(tpa2), ptr(qo2), ptr(q_fs2), 3, ptr(to2), ptr(t_fs2), 64, 11, 1, 15, -4, ptr(tb2))
+    import math
+    assert abs(float(sc2[0]) - 345.0 * (math.log(2.0) / 2.0)) < 1e-3, f"Expected exact 2-nt frameshift nats for 345, got {sc2[0]}"
+    assert int(tb2[4]) == 40 and int(tb2[8]) == 1 and int(tb2[9]) == 345, f"Expected alen=40, n_fs=1, raw=345 on isolated 2-nt frameshift, got tb={tb2.tolist()}"
+
+
+def test_v0151_flat_rows_multi_window_ties_and_outfmt16(tmp_path):
+    """v0.15.1 (Win #6): Verify _select_traceback_order edge cases, >15kb dual-strand multi-window blastx at -k 7 & -k 40, E=0.0 shared-name ties across multi-block, and all 16 outfmt columns across 4 modes."""
+    import numpy as np
+    from parallax import fast_cpu as fc
+
+    assert len(fc._select_traceback_order(np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), np.empty(0), np.empty(0), 5)) == 0
+    f_qi = np.array([0, 0, 0, 1], dtype=np.int32)
+    f_ti = np.array([5, 2, 1, 0], dtype=np.int32)
+    f_ev = np.array([0.0, 0.0, 0.0, 1e-5], dtype=np.float64)
+    f_bs = np.array([500.0, 500.0, 600.0, 50.0], dtype=np.float64)
+    assert len(fc._select_traceback_order(f_qi, f_ti, f_ev, f_bs, 0)) == 0
+    sel = fc._select_traceback_order(f_qi, f_ti, f_ev, f_bs, 2)
+    assert sel.tolist() == [2, 1, 3]
+
+    rng = np.random.default_rng(15106)
+    aa_ab = list("ACDEFGHIKLMNPQRSTVWY")
+    cod_map = {
+        "A": "GCT", "C": "TGT", "D": "GAT", "E": "GAA", "F": "TTT", "G": "GGT", "H": "CAT", "I": "ATT",
+        "K": "AAA", "L": "CTT", "M": "ATG", "N": "AAT", "P": "CCT", "Q": "CAA", "R": "CGT", "S": "TCT",
+        "T": "ACT", "V": "GTT", "W": "TGG", "Y": "TAT",
+    }
+    rc_tr = str.maketrans("ACGT", "TGCA")
+    prots = ["".join(rng.choice(aa_ab, size=220)) for _ in range(12)]
+    t_faa = tmp_path / "targets.faa"
+    with t_faa.open("w") as fh:
+        for i, p in enumerate(prots):
+            fh.write(f">t{i}\n{p}\n")
+        fh.write(f">t0\n{prots[0]}\n")
+    idx_3b = tmp_path / "idx_3b"
+    fc.makedb_aa_only(t_faa, idx_3b, block_aa_limit=900, quiet=True)
+    assert len(list((idx_3b / "blocks").iterdir())) >= 3
+
+    dna0 = "".join(cod_map[c] for c in prots[0])
+    dna1 = "".join(cod_map[c] for c in prots[1]).translate(rc_tr)[::-1]
+    pad = "".join(rng.choice(list("ACGT"), size=5000))
+    contig = pad + dna0 + pad + dna1 + pad
+    q_fna = tmp_path / "contig16k.fna"; q_fna.write_text(f">c16k\n{contig}\n")
+    q_faa = tmp_path / "qprot.faa"; q_faa.write_text(f">qp0\n{prots[0]}\n>qp1\n{prots[1]}\n")
+
+    all16 = "6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen qcovhsp frames"
+    for k_cap in (7, 40):
+        o_bx = tmp_path / f"bx_k{k_cap}.tsv"
+        fc.fast_search(q_fna, idx_3b, out_tsv=o_bx, mode="blastx", max_target_seqs=k_cap, outfmt=all16, quiet=True)
+        rows = [ln.split("\t") for ln in o_bx.read_text().splitlines() if ln.strip()]
+        assert len(rows) >= 2 and all(len(r) == 16 for r in rows)
+        hit_names = {r[1] for r in rows}
+        assert "t0" in hit_names and "t1" in hit_names
+    o_bp = tmp_path / "bp16.tsv"
+    fc.fast_search(q_faa, idx_3b, out_tsv=o_bp, mode="blastp", outfmt=all16, quiet=True)
+    assert len([ln for ln in o_bp.read_text().splitlines() if ln.strip()]) >= 2
+    o_tn = tmp_path / "tn16.tsv"
+    fc.fast_tblastn(q_faa, q_fna, out_tsv=o_tn, outfmt=all16, quiet=True)
+    assert len([ln for ln in o_tn.read_text().splitlines() if ln.strip()]) >= 2
+    o_tx = tmp_path / "tx16.tsv"
+    fc.fast_tblastx(q_fna, q_fna, out_tsv=o_tx, outfmt=all16, quiet=True)
+    assert len([ln for ln in o_tx.read_text().splitlines() if ln.strip()]) >= 1
+
+
+def test_v0151_index_bytes_npy_alignment_binary_and_rollback(tmp_path, monkeypatch):
+    """v0.15.1 (Win #7): Verify streaming .npy v1.0 64-byte header alignment, exact np.save byte parity, M/Q binary bytes, and truncated-write failure cleanup."""
+    import numpy as np
+    from parallax import fast_cpu as fc
+
+    faa = tmp_path / "mq.faa"
+    faa.write_text(">s0\nMQACDEFGHIKLMNPQRSTVWY*Xmq\n>s1\nMMMMQQQQAAAA\n")
+    out_idx = tmp_path / "idx_mq"
+    fc.makedb_aa_only(faa, out_idx, quiet=True)
+
+    t_aa_p = sorted(out_idx.rglob("t_aa.npy"))[0]
+    raw = t_aa_p.read_bytes()
+    assert raw[:6] == b"\x93NUMPY" and raw[6:8] == b"\x01\x00"
+    hdr_len = int.from_bytes(raw[8:10], "little")
+    assert (10 + hdr_len) % 64 == 0
+    arr = np.load(t_aa_p)
+    ref_p = tmp_path / "ref.npy"; np.save(ref_p, arr)
+    assert raw == ref_p.read_bytes()
+    bdir = t_aa_p.parent
+    t_names = (bdir / "names.txt").read_text().splitlines()
+    t_offs = np.load(bdir / "t_offsets.npy")
+    s0_i = t_names.index("s0")
+    s0_a = arr[int(t_offs[s0_i]) : int(t_offs[s0_i + 1])]
+    assert s0_a[0] == 10 and s0_a[1] == 13 and s0_a[22] == 20 and s0_a[23] == 21 and s0_a[24] == 10 and s0_a[25] == 13
+
+    orig_open = Path.open
+    class _ShortWriter:
+        def __init__(self, f): self._f = f
+        def __enter__(self): return self
+        def __exit__(self, *a): return self._f.__exit__(*a)
+        def write(self, b):
+            return self._f.write(b)
+        def writelines(self, lines):
+            for b in lines:
+                self._f.write(bytes(b)[:1])
+                raise OSError("simulated ENOSPC")
+    def _bad_open(self, mode="r", *a, **kw):
+        f = orig_open(self, mode, *a, **kw)
+        return _ShortWriter(f) if (self.name == "t_aa.npy" and "w" in mode) else f
+    monkeypatch.setattr(Path, "open", _bad_open)
+    try:
+        fc.makedb_aa_only(faa, tmp_path / "idx_fail", quiet=True)
+        assert False, "Expected OSError on truncated t_aa.npy write!"
+    except OSError:
+        pass

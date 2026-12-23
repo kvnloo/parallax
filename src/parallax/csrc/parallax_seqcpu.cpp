@@ -752,187 +752,300 @@ static inline i32 sw_b62_banded_buf(
 }
 
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
-// Shift 16 int16 lanes left by k_bytes in {2, 4, 8, 16}, filling low lanes from v_neg!
-__attribute__((target("avx2")))
-static inline __m256i slli_epi16_fill(__m256i x, __m256i v_neg, int k_bytes) {
-    __m256i lo_src = _mm256_permute2x128_si256(v_neg, x, 0x20);
-    if (k_bytes == 2)  return _mm256_alignr_epi8(x, lo_src, 14);
-    if (k_bytes == 4)  return _mm256_alignr_epi8(x, lo_src, 12);
-    if (k_bytes == 8)  return _mm256_alignr_epi8(x, lo_src, 8);
-    return lo_src;
+// Use a 16-bit lane only when every positive state and carry fits. A
+// saturated answer is retried by the caller using the 32-bit recurrence.
+static bool band_avx2_enabled(int step, int width, int go, int ge, int fs, int stop) {
+    return (step == 1 || step == 3) && width >= 0 && width <= (INT32_MAX - 1) / 2 &&
+           go >= 0 && ge >= 0 && fs >= 0 && std::max({go, ge, fs}) <= INT16_MAX &&
+           std::min(go, ge) <= INT16_MAX / 15 && stop >= INT8_MIN && stop <= 0 &&
+           cpu_supports_avx2_runtime();
 }
 
-// Runtime-CPUID AVX2 int16 banded frameshift Gotoh SW (pshufb BLOSUM62 + 4-step max-plus prefix scan for E!)
-// 100.000% bit-identical to sw_b62_banded_buf (auto-falls-back to scalar int32 if score >= 28000 or go < ge).
+struct BandScratch {
+    std::vector<i16> h, f;
+    std::vector<u8> symbols;
+};
+
+struct BandRows {
+    int8_t table[22][32]{};
+    explicit BandRows(int stop) {
+        for (int a = 0; a < 22; ++a) {
+            for (int b = 0; b < 22; ++b) {
+                table[a][b] = (a < 20 && b < 20) ? B62_I8[a][b]
+                            : (a == 20 || b == 20) ? (int8_t)stop : (int8_t)-1;
+            }
+        }
+    }
+};
+
+static inline i64 band_center(int i, int aq, int at, int step) {
+    const i64 r = (i64)i - aq;
+    return at + (r < 0 ? (r - step + 1) / step : r / step);
+}
+
+// In a nonempty row, intersect the requested band with the column axis.
+// Keep centers wide: a requested edge may itself be outside int32.
+static inline int band_left(i64 center, int radius) {
+    return (int)std::max<i64>(0, center - radius);
+}
+
+static inline int band_right(i64 center, int radius, int columns) {
+    return (int)std::min<i64>(columns, center + radius + 1);
+}
+
+// A backward walk can cross a checkpoint in the middle of a north gap.
+// Keep the predecessor score needed to open it; the first equality wins.
+struct BandWalk {
+    int i, j = -1, need = 0;
+};
+
+static bool band_path_block(const u8* q, const u8* t, int lt, const BandRows& scores,
+                            int step, int aq, int at, int band, int go, int ge, int fs,
+                            const i16* h, size_t pitch, int lo, int start, int high,
+                            BandWalk& walk, i32* dst) {
+    const int reach = step == 1 ? 1 : 4;
+    const int origin = start - reach;
+    int& i = walk.i;
+    int& j = walk.j;
+    if (j < 0) {
+        // The earliest record row fixes the end. Scan it only once.
+        const i64 c = band_center(i, aq, at, step);
+        const int left = band_left(c, band), width = band_right(c, band, lt) - left;
+        int k = 0;
+        const i16* row = h + (size_t)(i - origin) * pitch;
+        while (k < width && row[k] != high) ++k;
+        if (k == width) return false;
+        j = k + left;
+        dst[1] = i; dst[3] = j; dst[9] = high;
+    }
+    auto get = [&](int r, int c) -> int {
+        if (r < lo || c < 0 || c >= lt) return 0;
+        const i64 center = band_center(r, aq, at, step);
+        const int left = band_left(center, band);
+        if (c < left || c >= band_right(center, band, lt)) return 0;
+        return h[(size_t)(r - origin) * pitch + (c - left)];
+    };
+    while (i >= start && j >= 0) {
+        const int v = get(i, j);
+        if (walk.need) {
+            if (!v || walk.need > INT16_MAX) return false;
+            if (walk.need != v) {
+                i -= step; ++dst[4]; walk.need += ge;
+                continue;
+            }
+            walk.need = 0;
+        }
+        if (!v) { i = lo - 1; break; }
+        dst[0] = i; dst[2] = j;
+        const int sub = scores.table[std::min<int>(q[i], 21)][std::min<int>(t[j], 21)];
+        int jump = 0;
+        if (get(i - step, j - 1) + sub == v) jump = step;
+        else if (step == 3 && i - 2 >= lo && get(i - 2, j - 1) + sub - fs == v) jump = 2;
+        else if (step == 3 && i - 4 >= lo && get(i - 4, j - 1) + sub - fs == v) jump = 4;
+        if (jump) {
+            ++dst[4];
+            if (q[i] < 20 && q[i] == t[j]) ++dst[5]; else ++dst[6];
+            if (jump != step) ++dst[8];
+            i -= jump; --j;
+            continue;
+        }
+        ++dst[7];
+        int d = 1, need = v + go;
+        const int k = j - band_left(band_center(i, aq, at, step), band);
+        while (d <= k && need <= INT16_MAX && get(i, j - d) != need) {
+            ++d; need += ge;
+        }
+        if (d <= k && need <= INT16_MAX) {
+            j -= d; dst[4] += d;
+        } else {
+            i -= step; ++dst[4]; walk.need = v + go;
+        }
+    }
+    return true;
+}
+
+// Balance the active B rows with at most N/B restart states of K rows.
+static inline int band_block_length(int n, int k) {
+    return std::min(n, (int)std::ceil(std::sqrt((double)n * k)));
+}
+
 __attribute__((target("avx2")))
-static inline i32 sw_b62_banded_avx2_buf(
-    const u8* q, int Lq, int q_stride, const u8* t, int Lt,
-    int anchor_qp, int anchor_tp, int half_band,
-    int go, int ge, int fs, int stop_pen,
-    std::vector<i16>& H_ring, std::vector<i16>& F_ring,
-    std::vector<i32>& H_sc, std::vector<i32>& F_sc
-) {
-    if (Lq <= 0 || Lt <= 0) return 0;
-    if (go < ge || go > 4000 || ge < 0 || ge > 500 || fs < 0 || fs > 4000 || stop_pen < -128 || stop_pen > 127) {
-        return sw_b62_banded_buf(q, Lq, q_stride, t, Lt, anchor_qp, anchor_tp, half_band, go, ge, fs, stop_pen, H_sc, F_sc);
+static inline i16 max_band_word(__m256i v) {
+    __m128i x = _mm_max_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    x = _mm_sub_epi16(_mm_set1_epi16(INT16_MAX), x);
+    return (i16)(INT16_MAX - _mm_extract_epi16(_mm_minpos_epu16(x), 0));
+}
+
+// In a word, X is the best non-horizontal score. The horizontal gap is
+// a max-prefix of X[j]+j*D, D=min(go,ge), minus j*D+go-D. Setting the
+// carry to the prior maximum minus 16*D advances it a complete word.
+template <bool Trace, int Step>
+__attribute__((target("avx2")))
+static int sw_band_prefix(const u8* q, int lq, const u8* t, int lt, const BandRows& scores,
+                          int aq, int at, int band, int go, int ge, int fs,
+                          BandScratch& mem, i32* dst) {
+    // A valid anchor guarantees at least one nonempty row. Preserve the
+    // original scalar behavior for out-of-grid anchors.
+    if (lq <= 0 || lt <= 0) {
+        if constexpr (Trace) std::fill_n(dst, 10, 0);
+        return 0;
     }
-    const int step = q_stride;
-    int i_lo = std::max(0, anchor_qp - (anchor_tp + half_band) * step - step);
-    int i_hi = std::min(Lq - 1, anchor_qp + (Lt - 1 - anchor_tp + half_band) * step + step);
-    if (i_lo > i_hi) return 0;
+    if ((unsigned)aq >= (unsigned)lq || (unsigned)at >= (unsigned)lt) return INT16_MAX;
+    const int lo = (int)std::max<i64>(0, aq - ((i64)at + band) * Step);
+    const int hi = (int)std::min<i64>(lq - 1, aq + ((i64)lt - at + band) * Step - 1);
+    const i64 c0 = band_center(lo, aq, at, Step);
+    const i64 c1 = band_center(hi, aq, at, Step);
+    // The center visits each integer in [c0,c1]. The widest clipped row
+    // occurs at the one nearest the middle column (possibly a plateau).
+    const i64 mid = std::clamp<i64>((lt - 1) / 2, c0, c1);
+    const int widest = band_right(mid, band, lt) - band_left(mid, band);
+    const size_t rounded = ((size_t)widest + 15) & ~(size_t)15;
+    const size_t pitch = rounded + 2;
+    constexpr int reach = Step == 1 ? 1 : 4;
+    constexpr int state = reach + Step;
+    const int rows = hi - lo + 1;
+    const int tile = Trace ? band_block_length(rows, state) : rows;
+    const size_t live = (Trace ? (size_t)tile : 1) + reach;
+    const size_t height = live + (size_t)((rows - 1) / tile) * state;
+    if (height > mem.h.max_size() / pitch) return INT16_MAX;
+    if (mem.h.size() < height * pitch) mem.h.resize(height * pitch);
+    if (mem.f.size() < Step * pitch) mem.f.resize(Step * pitch);
+    std::fill_n(mem.h.data(), reach * pitch, (i16)0);
+    std::fill_n(mem.f.data(), Step * pitch, (i16)0);
+    // For each row we read complete words from the row's first column.
+    // No word ever ends more than fifteen cells past the last valid one.
+    const int first = band_left(c0, band), last = band_left(c1, band);
+    const size_t n = std::min((size_t)(last - first) + rounded,
+                              (size_t)(band_right(c1, band, lt) - first) + 15);
+    if (mem.symbols.size() < n) mem.symbols.resize(n);
+    const int limit = (int)std::min(n, (size_t)(lt - first));
+    for (int a = 0; a < limit; ++a) mem.symbols[a] = std::min<u8>(t[first + a], 21);
+    std::fill_n(mem.symbols.data() + limit, n - limit, (u8)21);
 
-    const i16 NEG16 = -20000;
-    size_t need = (size_t)5 * (size_t)Lt;
-    if (H_ring.size() < need) { H_ring.resize(need, 0); F_ring.resize(need, NEG16); }
-    std::fill(H_ring.begin(), H_ring.begin() + need, (i16)0);
-    std::fill(F_ring.begin(), F_ring.begin() + need, NEG16);
-    int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
-
-    const __m256i v_zero = _mm256_setzero_si256();
-    const __m256i v_neg  = _mm256_set1_epi16(NEG16);
-    const __m256i v_go   = _mm256_set1_epi16((i16)go);
-    const __m256i v_ge1  = _mm256_set1_epi16((i16)ge);
-    const __m256i v_ge2  = _mm256_set1_epi16((i16)(2 * ge));
-    const __m256i v_ge4  = _mm256_set1_epi16((i16)(4 * ge));
-    const __m256i v_ge8  = _mm256_set1_epi16((i16)(8 * ge));
-    const __m256i v_fs   = _mm256_set1_epi16((i16)fs);
-    const __m128i v_16   = _mm_set1_epi8(16);
-    const __m128i v_21   = _mm_set1_epi8(21);
-    const __m128i v_15   = _mm_set1_epi8(15);
-    __m256i v_best = v_zero;
-    i32 best_sc = 0;
-
-    for (int i = i_lo; i <= i_hi; ++i) {
-        int diff = i - anchor_qp;
-        int jc = anchor_tp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
-        int jlo = std::max(0, jc - half_band);
-        int jhi = std::min(Lt - 1, jc + half_band);
-        int cur_slot = i % 5;
-        i16* Hc = H_ring.data() + (size_t)cur_slot * (size_t)Lt;
-        i16* Fc = F_ring.data() + (size_t)cur_slot * (size_t)Lt;
-        if (prev_jlo[cur_slot] <= prev_jhi[cur_slot]) {
-            size_t cnt_z = (size_t)(prev_jhi[cur_slot] - prev_jlo[cur_slot] + 1);
-            std::memset(Hc + prev_jlo[cur_slot], 0, cnt_z * sizeof(i16));
-            std::fill(Fc + prev_jlo[cur_slot], Fc + prev_jlo[cur_slot] + cnt_z, NEG16);
-        }
-        prev_jlo[cur_slot] = jlo; prev_jhi[cur_slot] = jhi;
-        if (jlo > jhi) continue;
-
-        u8 qa = q[i];
-        const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
-        const bool q_stop = (qa == 20);
-        const bool has_step = (i - step >= i_lo);
-        const bool has_m2 = (step == 3 && i - 2 >= i_lo);
-        const bool has_m4 = (step == 3 && i - 4 >= i_lo);
-        const i16* Hm_step = has_step ? (H_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
-        const i16* Fm_step = has_step ? (F_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
-        const i16* Hm2 = has_m2 ? (H_ring.data() + (size_t)((i - 2) % 5) * (size_t)Lt) : nullptr;
-        const i16* Hm4 = has_m4 ? (H_ring.data() + (size_t)((i - 4) % 5) * (size_t)Lt) : nullptr;
-
-        int8_t lut_lo[16], lut_hi[16];
-        for (int a = 0; a < 16; ++a) lut_lo[a] = brow ? brow[a] : (int8_t)(q_stop ? stop_pen : -1);
-        for (int a = 0; a < 4; ++a)  lut_hi[a] = brow ? brow[16 + a] : (int8_t)(q_stop ? stop_pen : -1);
-        lut_hi[4] = (int8_t)stop_pen;
-        for (int a = 5; a < 16; ++a) lut_hi[a] = (int8_t)(q_stop ? stop_pen : -1);
-        const __m128i v_lut_lo = _mm_loadu_si128((const __m128i*)lut_lo);
-        const __m128i v_lut_hi = _mm_loadu_si128((const __m128i*)lut_hi);
-
-        i16 E_sc = NEG16;
-        int j = jlo;
-        if (j == 0 && j <= jhi) {
-            u8 ta = t[0];
-            i16 sub = (brow && ta < 20) ? (i16)brow[ta] : (i16)((q_stop || ta == 20) ? stop_pen : -1);
-            i16 diag = sub;
-            if (Hm2) { i16 d2 = (i16)(sub - fs); if (d2 > diag) diag = d2; }
-            if (Hm4) { i16 d4 = (i16)(sub - fs); if (d4 > diag) diag = d4; }
-            i16 f_val = NEG16;
-            if (Hm_step) { i16 fo = (i16)(Hm_step[0] - go), fe = (i16)(Fm_step[0] - ge); f_val = (fo > fe) ? fo : fe; }
-            Fc[0] = f_val;
-            i16 h = diag;
-            if (f_val > h) h = f_val;
-            if (h < 0) h = 0;
-            Hc[0] = h;
-            if ((i32)h > best_sc) best_sc = (i32)h;
-            i16 eo = (i16)(h - go), ee = (i16)(E_sc - ge);
-            E_sc = (eo > ee) ? eo : ee;
-            j = 1;
-        }
-
-        for (; j + 15 <= jhi; j += 16) {
-            __m128i ta_raw = _mm_loadu_si128((const __m128i*)(t + j));
-            __m128i ta_cl  = _mm_min_epu8(ta_raw, v_21);
-            __m128i is_hi  = _mm_cmpgt_epi8(ta_cl, v_15);
-            __m128i s_lo   = _mm_shuffle_epi8(v_lut_lo, ta_cl);
-            __m128i s_hi   = _mm_shuffle_epi8(v_lut_hi, _mm_sub_epi8(ta_cl, v_16));
-            __m128i sub8   = _mm_blendv_epi8(s_lo, s_hi, is_hi);
-            __m256i v_sub  = _mm256_cvtepi8_epi16(sub8);
-
-            __m256i v_prev = Hm_step ? _mm256_loadu_si256((const __m256i*)(Hm_step + j - 1)) : v_zero;
-            __m256i v_diag = _mm256_add_epi16(v_prev, v_sub);
-            if (Hm2) {
-                __m256i v_d2 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(Hm2 + j - 1)), v_sub), v_fs);
-                v_diag = _mm256_max_epi16(v_diag, v_d2);
+    const int d = std::min(go, ge);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i vgo = _mm256_set1_epi16((i16)go), vge = _mm256_set1_epi16((i16)ge);
+    const __m256i vfs = _mm256_set1_epi16((i16)fs);
+    const __m256i span = _mm256_set1_epi16((i16)(16 * d));
+    const __m256i seq = _mm256_setr_epi16(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+    const __m256i rise = _mm256_mullo_epi16(seq, _mm256_set1_epi16((i16)d));
+    const __m256i fall = _mm256_add_epi16(rise, _mm256_set1_epi16((i16)(go - d)));
+    __m256i total = zero;
+    int best = 0, end = lo;
+    int start = lo, stop = hi;
+    bool reverse = false;
+    BandWalk walk{lo};
+    for (;;) {
+        const int last_row = start + std::min(stop - start, tile - 1);
+        i64 center = band_center(start, aq, at, Step);
+        int phase = (int)((i64)start - aq - (center - at) * Step);
+        for (int i = start; i <= last_row; ++i) {
+            const int r = i - lo;
+            const int left = band_left(center, band);
+            const int width = band_right(center, band, lt) - left;
+            const size_t padded = ((size_t)width + 15) & ~(size_t)15;
+            const int tail = width - (int)(padded - 16);
+            const __m256i valid = _mm256_cmpgt_epi16(_mm256_set1_epi16((i16)tail), seq);
+            const u8* sym = mem.symbols.data() + (left - first);
+            const size_t index = (size_t)(i - start) + reach;
+            i16* row = mem.h.data() + 1;
+            i16* h = row + (Trace ? index : index % live) * pitch;
+            // At the same column, a parent lies at offset k plus the
+            // increase in clipped left edge. A diagonal is one slot back.
+            const int advance = left > 0;
+            const i16* incoming = row + (Trace ? index - Step : (index - Step) % live) * pitch + advance - 1;
+            const i16* minus2 = nullptr;
+            const i16* minus4 = nullptr;
+            if constexpr (Step == 3) {
+                const int d2 = std::min(left, (int)(phase < 2));
+                const int d4 = std::min(left, 1 + (phase == 0));
+                minus2 = row + (Trace ? index - 2 : (index - 2) % live) * pitch + d2 - 1;
+                minus4 = row + (Trace ? index - 4 : (index - 4) % live) * pitch + d4 - 1;
             }
-            if (Hm4) {
-                __m256i v_d4 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(Hm4 + j - 1)), v_sub), v_fs);
-                v_diag = _mm256_max_epi16(v_diag, v_d4);
+            i16* f = mem.f.data() + 1 + ((size_t)r % Step) * pitch;
+            const int8_t* tbl = scores.table[std::min<u8>(q[i], 21)];
+            const __m128i low = _mm_loadu_si128((const __m128i*)tbl);
+            const __m128i above = _mm_loadu_si128((const __m128i*)(tbl + 16));
+            __m256i carry = zero, peak = zero;
+            for (size_t j = 0; j < padded; j += 16) {
+                __m128i ids = _mm_loadu_si128((const __m128i*)(sym + j));
+                __m128i in_high = _mm_cmpgt_epi8(ids, _mm_set1_epi8(15));
+                __m128i sub = _mm_blendv_epi8(_mm_shuffle_epi8(low, ids), _mm_shuffle_epi8(above, ids), in_high);
+                __m256i dir = _mm256_loadu_si256((const __m256i*)(incoming + j));
+                if constexpr (Step == 3) {
+                    __m256i a = _mm256_loadu_si256((const __m256i*)(minus2 + j));
+                    __m256i b = _mm256_loadu_si256((const __m256i*)(minus4 + j));
+                    dir = _mm256_max_epi16(dir, _mm256_sub_epi16(_mm256_max_epi16(a, b), vfs));
+                }
+                __m256i diag = _mm256_adds_epi16(dir, _mm256_cvtepi8_epi16(sub));
+                __m256i ph = _mm256_loadu_si256((const __m256i*)(incoming + j + 1));
+                __m256i pf = _mm256_loadu_si256((const __m256i*)(f + j + advance));
+                __m256i ver = _mm256_max_epi16(_mm256_subs_epu16(ph, vgo), _mm256_subs_epu16(pf, vge));
+                __m256i x = _mm256_max_epi16(diag, ver);
+                __m256i u = _mm256_add_epi16(x, rise);
+                u = _mm256_max_epu16(u, _mm256_slli_si256(u, 2));
+                u = _mm256_max_epu16(u, _mm256_slli_si256(u, 4));
+                u = _mm256_max_epu16(u, _mm256_slli_si256(u, 8));
+                __m256i a = _mm256_shufflehi_epi16(u, 255);
+                __m256i b = _mm256_permute4x64_epi64(a, _MM_SHUFFLE(1,1,0,0));
+                // Only lanes 8..15 receive the prefix over lanes 0..7.
+                u = _mm256_max_epu16(u, _mm256_blend_epi32(zero, b, 0xf0));
+                u = _mm256_max_epu16(u, carry);
+                __m256i hh = _mm256_max_epi16(x, _mm256_subs_epu16(u, fall));
+                carry = _mm256_subs_epu16(_mm256_permute4x64_epi64(_mm256_shufflehi_epi16(u, 255), 255), span);
+                if (j + 16 == padded) {
+                    hh = _mm256_and_si256(hh, valid);
+                    ver = _mm256_and_si256(ver, valid);
+                }
+                _mm256_storeu_si256((__m256i*)(h + j), hh);
+                _mm256_storeu_si256((__m256i*)(f + j), ver);
+                peak = _mm256_max_epi16(peak, hh);
             }
-
-            __m256i v_F = v_neg;
-            if (Hm_step) {
-                __m256i v_fo = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(Hm_step + j)), v_go);
-                __m256i v_fe = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(Fm_step + j)), v_ge1);
-                v_F = _mm256_max_epi16(v_fo, v_fe);
-            }
-            _mm256_storeu_si256((__m256i*)(Fc + j), v_F);
-
-            __m256i v_hno = _mm256_max_epi16(v_zero, _mm256_max_epi16(v_diag, v_F));
-            __m256i v_S   = _mm256_sub_epi16(v_hno, v_go);
-            __m256i v_ein = _mm256_set1_epi16(E_sc);
-            __m256i v_E   = slli_epi16_fill(v_S, v_ein, 2);
-            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 2), v_ge1));
-            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 4), v_ge2));
-            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 8), v_ge4));
-            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 16), v_ge8));
-
-            __m256i v_h = _mm256_max_epi16(v_hno, v_E);
-            _mm256_storeu_si256((__m256i*)(Hc + j), v_h);
-            v_best = _mm256_max_epi16(v_best, v_h);
-
-            i16 e15 = (i16)_mm256_extract_epi16(v_E, 15);
-            i16 s15 = (i16)_mm256_extract_epi16(v_S, 15);
-            i16 ee15 = (i16)(e15 - ge);
-            E_sc = (s15 > ee15) ? s15 : ee15;
+            // A valid cell can reach one slot past either parent edge.
+            // Set the F guard only after its previous row has been read.
+            h[-1] = h[width] = f[width] = 0;
+            if (++phase == Step) { phase = 0; ++center; }
+            if constexpr (Trace) {
+                const int m = max_band_word(peak);
+                if (m > best) { best = m; end = i; }
+            } else total = _mm256_max_epi16(total, peak);
         }
-
-        i32 E_t = (i32)E_sc;
-        for (; j <= jhi; ++j) {
-            u8 ta = t[j];
-            int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
-            i32 diag = ((Hm_step && j > 0) ? (i32)Hm_step[j - 1] : 0) + sub;
-            if (Hm2) { i32 d2 = ((j > 0) ? (i32)Hm2[j - 1] : 0) + sub - fs; if (d2 > diag) diag = d2; }
-            if (Hm4) { i32 d4 = ((j > 0) ? (i32)Hm4[j - 1] : 0) + sub - fs; if (d4 > diag) diag = d4; }
-            i32 f_val = (i32)NEG16;
-            if (Hm_step) { i32 fo = (i32)Hm_step[j] - go, fe = (i32)Fm_step[j] - ge; f_val = (fo > fe) ? fo : fe; }
-            Fc[j] = (i16)std::max((i32)NEG16, f_val);
-            i32 h = diag;
-            if (E_t > h) h = E_t;
-            if (f_val > h) h = f_val;
-            if (h < 0) h = 0;
-            Hc[j] = (i16)std::min((i32)32000, h);
-            if (h > best_sc) best_sc = h;
-            i32 eo = h - go, ee = E_t - ge;
-            E_t = (eo > ee) ? eo : ee;
+        if constexpr (!Trace) return max_band_word(total);
+        if (!reverse) {
+            if (best == INT16_MAX) return best;
+            if (last_row < hi) {
+                // A full block ends here. The gap ring is indexed globally.
+                const size_t slot = (size_t)((start - lo) / tile);
+                i16* save = mem.h.data() + (live + slot * state) * pitch;
+                std::copy_n(mem.h.data() + (size_t)tile * pitch, reach * pitch, save);
+                std::copy_n(mem.f.data(), Step * pitch, save + reach * pitch);
+                std::copy_n(save, reach * pitch, mem.h.data());
+                start = last_row + 1;
+                continue;
+            }
+            std::fill_n(dst, 10, 0);
+            if (!best) return 0;
+            walk.i = end; reverse = true;
+        }
+        if (walk.i >= start) {
+            if (!band_path_block(q, t, lt, scores, Step, aq, at, band, go, ge, fs,
+                                 mem.h.data() + 1, pitch, lo, start, best, walk, dst)) return INT16_MAX;
+            if (walk.i < lo || walk.j < 0) return walk.need ? INT16_MAX : best;
+        }
+        // Only the live block has been discarded. Restore its exact initial
+        // state and replay up to the next required row, never past it.
+        const int slot = (walk.i - lo) / tile;
+        start = lo + slot * tile;
+        stop = walk.i;
+        if (slot == 0) {
+            std::fill_n(mem.h.data(), reach * pitch, (i16)0);
+            std::fill_n(mem.f.data(), Step * pitch, (i16)0);
+        } else {
+            const i16* save = mem.h.data() + (live + (size_t)(slot - 1) * state) * pitch;
+            std::copy_n(save, reach * pitch, mem.h.data());
+            std::copy_n(save + reach * pitch, Step * pitch, mem.f.data());
         }
     }
-
-    i16 btmp[16];
-    _mm256_storeu_si256((__m256i*)btmp, v_best);
-    for (int l = 0; l < 16; ++l) if ((i32)btmp[l] > best_sc) best_sc = (i32)btmp[l];
-    if (best_sc >= 28000) {
-        return sw_b62_banded_buf(q, Lq, q_stride, t, Lt, anchor_qp, anchor_tp, half_band, go, ge, fs, stop_pen, H_sc, F_sc);
-    }
-    return best_sc;
 }
 #endif
 
@@ -944,262 +1057,42 @@ extern "C" void fast_cpu_sw_b62_banded_batch(
 ) {
     if (P <= 0) return;
     constexpr float HALFBIT_TO_NAT = 0.34657359027997264f;
-    const bool use_avx2 = cpu_supports_avx2_runtime();
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+    const bool vectorized = band_avx2_enabled(q_stride, half_band, go, ge, fs, stop_pen);
+    const BandRows scores(vectorized ? stop_pen : 0);
+#endif
     #pragma omp parallel
     {
-        std::vector<i32> H_ring, F_ring;
-        H_ring.reserve(5 * 2048); F_ring.reserve(5 * 2048);
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
-        std::vector<i16> H16, F16;
-        if (use_avx2) { H16.reserve(5 * 2048); F16.reserve(5 * 2048); }
+        BandScratch mem;
 #endif
+        std::vector<i32> H_ring, F_ring;
         #pragma omp for schedule(dynamic, 32)
         for (i64 k = 0; k < P; ++k) {
             i32 qi = pair_q[k], ti = pair_t[k];
-            i32 sc;
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
-            if (use_avx2) {
-                sc = sw_b62_banded_avx2_buf(
-                    q_aa_flat + q_offsets[qi], (int)(q_offsets[qi + 1] - q_offsets[qi]), q_stride,
-                    t_aa_flat + t_offsets[ti], (int)(t_offsets[ti + 1] - t_offsets[ti]),
-                    (int)pair_qpos[k], (int)pair_tpos[k], half_band,
-                    go, ge, fs, stop_pen, H16, F16, H_ring, F_ring
-                );
-            } else
-#endif
-            {
-                (void)use_avx2;
-                sc = sw_b62_banded_buf(
-                    q_aa_flat + q_offsets[qi], (int)(q_offsets[qi + 1] - q_offsets[qi]), q_stride,
-                    t_aa_flat + t_offsets[ti], (int)(t_offsets[ti + 1] - t_offsets[ti]),
-                    (int)pair_qpos[k], (int)pair_tpos[k], half_band,
-                    go, ge, fs, stop_pen, H_ring, F_ring
-                );
+            if (vectorized) {
+                const u8* q = q_aa_flat + q_offsets[qi];
+                const u8* t = t_aa_flat + t_offsets[ti];
+                const int nq = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+                const int nt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
+                const int aq = pair_qpos[k], at = pair_tpos[k];
+                const int v = q_stride == 3
+                    ? sw_band_prefix<false, 3>(q, nq, t, nt, scores, aq, at, half_band, go, ge, fs, mem, nullptr)
+                    : sw_band_prefix<false, 1>(q, nq, t, nt, scores, aq, at, half_band, go, ge, fs, mem, nullptr);
+                if (v < INT16_MAX) { out_nats[k] = (float)v * HALFBIT_TO_NAT; continue; }
             }
+#endif
+            i32 sc = sw_b62_banded_buf(
+                q_aa_flat + q_offsets[qi], (int)(q_offsets[qi + 1] - q_offsets[qi]), q_stride,
+                t_aa_flat + t_offsets[ti], (int)(t_offsets[ti + 1] - t_offsets[ti]),
+                (int)pair_qpos[k], (int)pair_tpos[k], half_band,
+                go, ge, fs, stop_pen, H_ring, F_ring
+            );
             out_nats[k] = (float)sc * HALFBIT_TO_NAT;
         }
     }
 }
-
-#if defined(PARALLAX_X86_RUNTIME_AVX2)
-// Runtime-CPUID AVX2 int16 forward pass for banded traceback (bit-identical u8 traceback codes to scalar!).
-// Returns true on success (setting out_best, out_bi, out_bj); returns false if saturation (>= 28000) or go < ge -> caller runs exact scalar!
-__attribute__((target("avx2")))
-static inline bool sw_b62_banded_avx2_tb_fill(
-    const u8* q, int Lq, int q_stride, const u8* t, int Lt,
-    int aqp, int atp, int half_band, int i_lo, int i_hi, int BW,
-    int go, int ge, int fs, int stop_pen,
-    std::vector<u8>& tr, std::vector<i16>& H_ring, std::vector<i16>& F_ring,
-    i32& out_best, int& out_bi, int& out_bj
-) {
-    (void)Lq;
-    if (go < ge || go > 4000 || ge < 0 || ge > 500 || fs < 0 || fs > 4000 || stop_pen < -128 || stop_pen > 127) return false;
-    const int step = q_stride;
-    const i16 NEG16 = -20000;
-    size_t need_rf = (size_t)5 * (size_t)Lt;
-    if (H_ring.size() < need_rf) { H_ring.resize(need_rf, 0); F_ring.resize(need_rf, NEG16); }
-    std::fill(H_ring.begin(), H_ring.begin() + need_rf, (i16)0);
-    std::fill(F_ring.begin(), F_ring.begin() + need_rf, NEG16);
-    int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
-
-    const __m256i v_zero = _mm256_setzero_si256();
-    const __m256i v_neg  = _mm256_set1_epi16(NEG16);
-    const __m256i v_go   = _mm256_set1_epi16((i16)go);
-    const __m256i v_ge1  = _mm256_set1_epi16((i16)ge);
-    const __m256i v_ge2  = _mm256_set1_epi16((i16)(2 * ge));
-    const __m256i v_ge4  = _mm256_set1_epi16((i16)(4 * ge));
-    const __m256i v_ge8  = _mm256_set1_epi16((i16)(8 * ge));
-    const __m256i v_fs   = _mm256_set1_epi16((i16)fs);
-    const __m256i v_c1   = _mm256_set1_epi16(1);
-    const __m256i v_c2   = _mm256_set1_epi16(2);
-    const __m256i v_c3   = _mm256_set1_epi16(3);
-    const __m256i v_c4   = _mm256_set1_epi16(4);
-    const __m256i v_c5   = _mm256_set1_epi16(5);
-    const __m256i v_b8   = _mm256_set1_epi16(8);
-    const __m256i v_b16  = _mm256_set1_epi16(16);
-    const __m128i v_16   = _mm_set1_epi8(16);
-    const __m128i v_21   = _mm_set1_epi8(21);
-    const __m128i v_15   = _mm_set1_epi8(15);
-
-    i32 best = 0; int bi = i_lo, bj = 0;
-    __m256i v_best_cur = v_zero;
-
-    for (int i = i_lo; i <= i_hi; ++i) {
-        int diff = i - aqp;
-        int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
-        int j0_band = jc - half_band;
-        int jlo = std::max(0, j0_band);
-        int jhi = std::min(Lt - 1, jc + half_band);
-        int cur_slot = i % 5;
-        i16* Hc = H_ring.data() + (size_t)cur_slot * (size_t)Lt;
-        i16* Fc = F_ring.data() + (size_t)cur_slot * (size_t)Lt;
-        if (prev_jlo[cur_slot] <= prev_jhi[cur_slot]) {
-            size_t cnt_z = (size_t)(prev_jhi[cur_slot] - prev_jlo[cur_slot] + 1);
-            std::memset(Hc + prev_jlo[cur_slot], 0, cnt_z * sizeof(i16));
-            std::fill(Fc + prev_jlo[cur_slot], Fc + prev_jlo[cur_slot] + cnt_z, NEG16);
-        }
-        prev_jlo[cur_slot] = jlo; prev_jhi[cur_slot] = jhi;
-        if (jlo > jhi) continue;
-
-        u8 qa = q[i];
-        const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
-        const bool q_stop = (qa == 20);
-        const bool has_step = (i - step >= i_lo);
-        const bool has_m2 = (step == 3 && i - 2 >= i_lo);
-        const bool has_m4 = (step == 3 && i - 4 >= i_lo);
-        const i16* Hm_step = has_step ? (H_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
-        const i16* Fm_step = has_step ? (F_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
-        const i16* Hm2 = has_m2 ? (H_ring.data() + (size_t)((i - 2) % 5) * (size_t)Lt) : nullptr;
-        const i16* Hm4 = has_m4 ? (H_ring.data() + (size_t)((i - 4) % 5) * (size_t)Lt) : nullptr;
-        u8* trow = tr.data() + (size_t)(i - i_lo) * (size_t)BW;
-
-        int8_t lut_lo[16], lut_hi[16];
-        for (int a = 0; a < 16; ++a) lut_lo[a] = brow ? brow[a] : (int8_t)(q_stop ? stop_pen : -1);
-        for (int a = 0; a < 4; ++a)  lut_hi[a] = brow ? brow[16 + a] : (int8_t)(q_stop ? stop_pen : -1);
-        lut_hi[4] = (int8_t)stop_pen;
-        for (int a = 5; a < 16; ++a) lut_hi[a] = (int8_t)(q_stop ? stop_pen : -1);
-        const __m128i v_lut_lo = _mm_loadu_si128((const __m128i*)lut_lo);
-        const __m128i v_lut_hi = _mm_loadu_si128((const __m128i*)lut_hi);
-
-        i16 E_sc = NEG16; u8 e_ext_sc = 0;
-        int j = jlo;
-        if (j == 0 && j <= jhi) {
-            u8 ta = t[0];
-            i16 sub = (brow && ta < 20) ? (i16)brow[ta] : (i16)((q_stop || ta == 20) ? stop_pen : -1);
-            i16 diag = sub; u8 d_code = 1;
-            if (Hm2) { i16 d2 = (i16)(sub - fs); if (d2 > diag) { diag = d2; d_code = 2; } }
-            if (Hm4) { i16 d4 = (i16)(sub - fs); if (d4 > diag) { diag = d4; d_code = 3; } }
-            i16 f_val = NEG16; u8 f_ext = 0;
-            if (Hm_step) {
-                i16 fo = (i16)(Hm_step[0] - go), fe = (i16)(Fm_step[0] - ge);
-                if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
-            }
-            Fc[0] = f_val;
-            i16 h = 0; u8 h_code = 0;
-            if (diag > h) { h = diag; h_code = d_code; }
-            if (f_val > h) { h = f_val; h_code = 5; }
-            Hc[0] = h;
-            trow[0 - j0_band] = (u8)(h_code | (e_ext_sc << 3) | (f_ext << 4));
-            if ((i32)h > best) { best = (i32)h; bi = i; bj = 0; v_best_cur = _mm256_set1_epi16(h); }
-            i16 eo = (i16)(h - go), ee = (i16)(E_sc - ge);
-            if (ee > eo) { E_sc = ee; e_ext_sc = 1; } else { E_sc = eo; e_ext_sc = 0; }
-            j = 1;
-        }
-
-        for (; j + 15 <= jhi; j += 16) {
-            __m128i ta_raw = _mm_loadu_si128((const __m128i*)(t + j));
-            __m128i ta_cl  = _mm_min_epu8(ta_raw, v_21);
-            __m128i is_hi  = _mm_cmpgt_epi8(ta_cl, v_15);
-            __m128i s_lo   = _mm_shuffle_epi8(v_lut_lo, ta_cl);
-            __m128i s_hi   = _mm_shuffle_epi8(v_lut_hi, _mm_sub_epi8(ta_cl, v_16));
-            __m256i v_sub  = _mm256_cvtepi8_epi16(_mm_blendv_epi8(s_lo, s_hi, is_hi));
-
-            __m256i v_prev = Hm_step ? _mm256_loadu_si256((const __m256i*)(Hm_step + j - 1)) : v_zero;
-            __m256i v_diag = _mm256_add_epi16(v_prev, v_sub);
-            __m256i v_dcode = v_c1;
-            if (Hm2) {
-                __m256i v_d2 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(Hm2 + j - 1)), v_sub), v_fs);
-                __m256i m2 = _mm256_cmpgt_epi16(v_d2, v_diag);
-                v_diag  = _mm256_blendv_epi8(v_diag, v_d2, m2);
-                v_dcode = _mm256_blendv_epi8(v_dcode, v_c2, m2);
-            }
-            if (Hm4) {
-                __m256i v_d4 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(Hm4 + j - 1)), v_sub), v_fs);
-                __m256i m4 = _mm256_cmpgt_epi16(v_d4, v_diag);
-                v_diag  = _mm256_blendv_epi8(v_diag, v_d4, m4);
-                v_dcode = _mm256_blendv_epi8(v_dcode, v_c3, m4);
-            }
-
-            __m256i v_F = v_neg;
-            __m256i v_fext = v_zero;
-            if (Hm_step) {
-                __m256i v_fo = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(Hm_step + j)), v_go);
-                __m256i v_fe = _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(Fm_step + j)), v_ge1);
-                __m256i mf = _mm256_cmpgt_epi16(v_fe, v_fo);
-                v_F    = _mm256_blendv_epi8(v_fo, v_fe, mf);
-                v_fext = _mm256_and_si256(mf, v_b16);
-            }
-            _mm256_storeu_si256((__m256i*)(Fc + j), v_F);
-
-            __m256i v_hno = _mm256_max_epi16(v_zero, _mm256_max_epi16(v_diag, v_F));
-            __m256i v_S   = _mm256_sub_epi16(v_hno, v_go);
-            __m256i v_ein = _mm256_set1_epi16(E_sc);
-            __m256i v_E   = slli_epi16_fill(v_S, v_ein, 2);
-            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 2), v_ge1));
-            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 4), v_ge2));
-            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 8), v_ge4));
-            v_E = _mm256_max_epi16(v_E, _mm256_sub_epi16(slli_epi16_fill(v_E, v_neg, 16), v_ge8));
-
-            // Exact scalar tie-breaking order: h=0; if (diag>h) h=diag; if (E>h) h=E; if (F>h) h=F!
-            __m256i v_h     = v_zero;
-            __m256i v_hcode = v_zero;
-            __m256i md = _mm256_cmpgt_epi16(v_diag, v_h);
-            v_h     = _mm256_blendv_epi8(v_h, v_diag, md);
-            v_hcode = _mm256_blendv_epi8(v_hcode, v_dcode, md);
-            __m256i me = _mm256_cmpgt_epi16(v_E, v_h);
-            v_h     = _mm256_blendv_epi8(v_h, v_E, me);
-            v_hcode = _mm256_blendv_epi8(v_hcode, v_c4, me);
-            __m256i mfv = _mm256_cmpgt_epi16(v_F, v_h);
-            v_h     = _mm256_blendv_epi8(v_h, v_F, mfv);
-            v_hcode = _mm256_blendv_epi8(v_hcode, v_c5, mfv);
-            _mm256_storeu_si256((__m256i*)(Hc + j), v_h);
-
-            // Exact e_ext[l] = (l==0) ? e_ext_sc : ((E[l-1] - ge > H[l-1] - go) ? 1 : 0)!
-            __m256i v_ee_out = _mm256_sub_epi16(v_E, v_ge1);
-            __m256i v_eo_out = _mm256_sub_epi16(v_h, v_go);
-            __m256i v_eext_out = _mm256_and_si256(_mm256_cmpgt_epi16(v_ee_out, v_eo_out), v_b8);
-            __m256i v_eext = slli_epi16_fill(v_eext_out, _mm256_set1_epi16((i16)(e_ext_sc << 3)), 2);
-
-            __m256i v_code = _mm256_or_si256(v_hcode, _mm256_or_si256(v_eext, v_fext));
-            __m256i v_pk = _mm256_permute4x64_epi64(_mm256_packus_epi16(v_code, v_zero), 0xD8);
-            _mm_storeu_si128((__m128i*)(trow + j - j0_band), _mm256_castsi256_si128(v_pk));
-
-            // Check if any lane beats current best (rare -> branch predictor skips 99% of chunks!)
-            if (!_mm256_testz_si256(_mm256_cmpgt_epi16(v_h, v_best_cur), _mm256_set1_epi16(-1))) {
-                i16 htmp[16];
-                _mm256_storeu_si256((__m256i*)htmp, v_h);
-                for (int l = 0; l < 16; ++l) {
-                    if ((i32)htmp[l] > best) {
-                        best = (i32)htmp[l]; bi = i; bj = j + l;
-                        v_best_cur = _mm256_set1_epi16(htmp[l]);
-                    }
-                }
-            }
-
-            i16 ee15 = (i16)_mm256_extract_epi16(v_ee_out, 15);
-            i16 eo15 = (i16)_mm256_extract_epi16(v_eo_out, 15);
-            if (ee15 > eo15) { E_sc = ee15; e_ext_sc = 1; } else { E_sc = eo15; e_ext_sc = 0; }
-        }
-
-        i32 E_t = (i32)E_sc; u8 e_ext_t = e_ext_sc;
-        for (; j <= jhi; ++j) {
-            u8 ta = t[j];
-            int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
-            i32 diag = ((Hm_step && j > 0) ? (i32)Hm_step[j - 1] : 0) + sub; u8 d_code = 1;
-            if (Hm2) { i32 d2 = ((j > 0) ? (i32)Hm2[j - 1] : 0) + sub - fs; if (d2 > diag) { diag = d2; d_code = 2; } }
-            if (Hm4) { i32 d4 = ((j > 0) ? (i32)Hm4[j - 1] : 0) + sub - fs; if (d4 > diag) { diag = d4; d_code = 3; } }
-            i32 f_val = (i32)NEG16; u8 f_ext = 0;
-            if (Hm_step) {
-                i32 fo = (i32)Hm_step[j] - go, fe = (i32)Fm_step[j] - ge;
-                if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
-            }
-            Fc[j] = (i16)std::max((i32)NEG16, f_val);
-            i32 h = 0; u8 h_code = 0;
-            if (diag > h) { h = diag; h_code = d_code; }
-            if (E_t > h) { h = E_t; h_code = 4; }
-            if (f_val > h) { h = f_val; h_code = 5; }
-            Hc[j] = (i16)std::min((i32)32000, h);
-            trow[j - j0_band] = (u8)(h_code | (e_ext_t << 3) | (f_ext << 4));
-            if (h > best) { best = h; bi = i; bj = j; v_best_cur = _mm256_set1_epi16((i16)std::min((i32)32000, best)); }
-            i32 eo = h - go, ee = E_t - ge;
-            if (ee > eo) { E_t = ee; e_ext_t = 1; } else { E_t = eo; e_ext_t = 0; }
-        }
-    }
-    if (best >= 28000) return false;
-    out_best = best; out_bi = bi; out_bj = bj;
-    return true;
-}
-#endif
 
 extern "C" void fast_cpu_sw_b62_banded_traceback(
     i64 P, const i32* pair_q, const i32* pair_t, const i32* pair_qpos, const i32* pair_tpos,
@@ -1211,16 +1104,16 @@ extern "C" void fast_cpu_sw_b62_banded_traceback(
     const int step = q_stride;
     const int NEG = -1000000;
     const int BW = 2 * half_band + 1;
-    const bool use_avx2 = cpu_supports_avx2_runtime();
-
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+    const bool vectorized = band_avx2_enabled(q_stride, half_band, go, ge, fs, stop_pen);
+    const BandRows scores(vectorized ? stop_pen : 0);
+#endif
     #pragma omp parallel
     {
         std::vector<u8> tr;
         std::vector<i32> H_ring, F_ring;
-        tr.reserve(256 * 1024); H_ring.reserve(5 * 2048); F_ring.reserve(5 * 2048);
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
-        std::vector<i16> H16, F16;
-        if (use_avx2) { H16.reserve(5 * 2048); F16.reserve(5 * 2048); }
+        BandScratch mem;
 #endif
         #pragma omp for schedule(dynamic, 16)
         for (i64 k = 0; k < P; ++k) {
@@ -1231,6 +1124,14 @@ extern "C" void fast_cpu_sw_b62_banded_traceback(
             const u8* t = t_aa_flat + t_offsets[ti];
             int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
             int aqp = (int)pair_qpos[k], atp = (int)pair_tpos[k];
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+            if (vectorized) {
+                const int v = q_stride == 3
+                    ? sw_band_prefix<true, 3>(q, Lq, t, Lt, scores, aqp, atp, half_band, go, ge, fs, mem, dst)
+                    : sw_band_prefix<true, 1>(q, Lq, t, Lt, scores, aqp, atp, half_band, go, ge, fs, mem, dst);
+                if (v < INT16_MAX) continue;
+            }
+#endif
             if (Lq <= 0 || Lt <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
             int i_lo = std::max(0, aqp - (atp + half_band) * step - step);
             int i_hi = std::min(Lq - 1, aqp + (Lt - 1 - atp + half_band) * step + step);
@@ -1242,25 +1143,12 @@ extern "C" void fast_cpu_sw_b62_banded_traceback(
             std::memset(tr.data(), 0, need_tr);
 
             i32 best = 0; int bi = i_lo, bj = 0;
-            bool done_avx2 = false;
-#if defined(PARALLAX_X86_RUNTIME_AVX2)
-            if (use_avx2) {
-                done_avx2 = sw_b62_banded_avx2_tb_fill(
-                    q, Lq, q_stride, t, Lt, aqp, atp, half_band, i_lo, i_hi, BW,
-                    go, ge, fs, stop_pen, tr, H16, F16, best, bi, bj
-                );
-            }
-#else
-            (void)use_avx2;
-#endif
-            if (!done_avx2) {
-                if (use_avx2) std::memset(tr.data(), 0, need_tr);
+            {
                 size_t need_rf = (size_t)5 * (size_t)Lt;
                 if (H_ring.size() < need_rf) { H_ring.resize(need_rf, 0); F_ring.resize(need_rf, NEG); }
                 std::fill(H_ring.begin(), H_ring.begin() + need_rf, 0);
                 std::fill(F_ring.begin(), F_ring.begin() + need_rf, NEG);
                 int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
-                best = 0; bi = i_lo; bj = 0;
 
                 for (int i = i_lo; i <= i_hi; ++i) {
                     int diff = i - aqp;
