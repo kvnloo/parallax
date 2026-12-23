@@ -1,4 +1,4 @@
-// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v5)
+// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v6)
 // - Portable across Linux x86_64 (runtime CPUID AVX2 dispatch, zero global -mavx2!),
 //   Linux aarch64, and macOS Apple Silicon (exact bit-identical scalar fallback).
 // - Zero heuristics, exact NCBI BLOSUM62 half-bit arithmetic, deterministic tie-breaking.
@@ -156,7 +156,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 5; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 6; }
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
@@ -644,6 +644,11 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         }
     }
 
+    // Rows are written back to back (row qi starts at sum(out_counts[0..qi))), so only slots holding a candidate are touched.
+    std::vector<i64> row_off((size_t)Nq + 1, 0);
+    for (i64 qi = 0; qi < Nq; ++qi)
+        row_off[(size_t)qi + 1] = row_off[(size_t)qi] + (i64)std::min(global_cands[(size_t)qi].size(), (size_t)top_k);
+
     #pragma omp parallel for schedule(dynamic, 32)
     for (i64 qi = 0; qi < Nq; ++qi) {
         auto& vec = global_cands[(size_t)qi];
@@ -655,18 +660,15 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         }
         std::sort(vec.begin(), vec.end(), cmp_cand);
         out_counts[qi] = cnt;
-        i32* dst_t  = out_t_idx  + qi * top_k;
-        i16* dst_s  = out_scores + qi * top_k;
-        i32* dst_p  = out_qpos   + qi * top_k;
-        i32* dst_tp = out_tpos   + qi * top_k;
+        i32* dst_t  = out_t_idx  + row_off[(size_t)qi];
+        i16* dst_s  = out_scores + row_off[(size_t)qi];
+        i32* dst_p  = out_qpos   + row_off[(size_t)qi];
+        i32* dst_tp = out_tpos   + row_off[(size_t)qi];
         for (int k = 0; k < cnt; ++k) {
             dst_t[k]  = vec[k].t_idx;
             dst_s[k]  = vec[k].score;
             dst_p[k]  = vec[k].q_pos;
             dst_tp[k] = vec[k].t_pos;
-        }
-        for (int k = cnt; k < top_k; ++k) {
-            dst_t[k] = -1; dst_s[k] = 0; dst_p[k] = 0; dst_tp[k] = 0;
         }
     }
 }
