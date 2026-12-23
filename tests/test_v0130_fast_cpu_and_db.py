@@ -710,7 +710,7 @@ def test_v0140_seqcpu_abi_v3_mgf_parity_and_unrelated_blocks_guard(tmp_path):
     from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 4
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 5
 
     # 1. Pure-BLOSUM62 20-AA MGF exact parity vs host_arrays::evo_mgf_two_sided_cpp!
     ha = fc._load_host_arrays_lib()
@@ -970,7 +970,7 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 4
+    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 5
 
     # 1. AVX2 vs scalar bit-exactness with tight, exact, loose, and disabled (0) stop_scores
     rng = np.random.default_rng(202612)
@@ -1066,3 +1066,226 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
     qstart_win = int(rows[0].split("\t")[6])
     assert ev_win < ev1, f"Expected Window 2 ({ev_win}) to beat passing Window 1 ({ev1})"
     assert qstart_win > len(to_dna(w1_aa)) + 1000, f"Expected winning hit from Window 2, got qstart={qstart_win}"
+
+
+def test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance(tmp_path):
+    """v0.15.0: Verify ABI v5 6-shape Altschul 2-hit + diagonal dedup is query-order and revcomp invariant."""
+    import random
+    from parallax import fast_cpu as fc
+
+    lib = fc._load_seqcpu_lib()
+    assert lib.parallax_seqcpu_abi_version() == 5
+    assert fc.FAST_N_SHAPES == 6
+    assert fc.FAST_DIAG_WIN == 48
+
+    rng = random.Random(2026015)
+    aa = "ACDEFGHIKLMNPQRSTVWY"
+    targets = [(f"t{i}", "".join(rng.choices(aa, k=160))) for i in range(40)]
+    t_faa = tmp_path / "targets.faa"
+    t_faa.write_text("".join(f">{n}\n{s}\n" for n, s in targets))
+    idx_d = tmp_path / "idx"
+    fc.makedb_aa_only(t_faa, idx_d, quiet=True)
+
+    # Plant diverged homologs with multiple mutated segments so 2-hit diagonal pairing is exercised.
+    codons = {
+        "A": "GCT", "C": "TGC", "D": "GAT", "E": "GAA", "F": "TTC", "G": "GGT", "H": "CAT",
+        "I": "ATT", "K": "AAA", "L": "CTG", "M": "ATG", "N": "AAT", "P": "CCG", "Q": "CAG",
+        "R": "CGT", "S": "TCT", "T": "ACT", "V": "GTT", "W": "TGG", "Y": "TAT",
+    }
+    queries = []
+    for i in range(12):
+        prot = list(targets[i][1][10:110])
+        for k in range(0, len(prot), 4):
+            prot[k] = rng.choice(aa)
+        dna = "".join(codons[c] for c in prot)
+        queries.append((f"q{i}", dna))
+    q1 = tmp_path / "q1.fna"
+    q1.write_text("".join(f">{n}\n{s}\n" for n, s in queries))
+    qsh = list(queries)
+    rng.shuffle(qsh)
+    q2 = tmp_path / "q2.fna"
+    q2.write_text("".join(f">{n}\n{s}\n" for n, s in qsh))
+    rc_tr = str.maketrans("ACGTacgt", "TGCAtgca")
+    q3 = tmp_path / "q3_rc.fna"
+    q3.write_text("".join(f">{n}\n{s.translate(rc_tr)[::-1]}\n" for n, s in queries))
+
+    o1, o2, o3 = tmp_path / "o1.tsv", tmp_path / "o2.tsv", tmp_path / "o3.tsv"
+    fc.fast_search(q1, idx_d, out_tsv=o1, mode="blastx", evalue=1e-2, quiet=True)
+    fc.fast_search(q2, idx_d, out_tsv=o2, mode="blastx", evalue=1e-2, quiet=True)
+    fc.fast_search(q3, idx_d, out_tsv=o3, mode="blastx", evalue=1e-2, quiet=True)
+
+    r1 = sorted(o1.read_text().splitlines())
+    r2 = sorted(o2.read_text().splitlines())
+    assert len(r1) >= 8, f"Expected homolog hits, got {len(r1)}"
+    assert r1 == r2, "Query-shuffle order changed v0.15.0 output!"
+    def _norm(p):
+        return sorted((c[0], c[1], c[2], c[3], c[4], c[5], c[8], c[9], c[10], c[11])
+                      for ln in p.read_text().splitlines() if ln.strip() for c in [ln.split("\t")])
+    assert _norm(o1) == _norm(o3), "Reverse-complement changed v0.15.0 output!"
+
+
+def test_v0150_prefilter_nonpositive_top_k_and_empty_guards(tmp_path):
+    """v0.15.0: Verify top_k <= 0 and empty query/target inputs return cleanly without UB or abort."""
+    from parallax import fast_cpu as fc
+
+    t_faa = tmp_path / "t.faa"
+    t_faa.write_text(">t0\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE\n")
+    idx_d = tmp_path / "idx"
+    fc.makedb_aa_only(t_faa, idx_d, quiet=True)
+    q_faa = tmp_path / "q.faa"
+    q_faa.write_text(">q0\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE\n")
+
+    for bad_k in (0, -1):
+        out_tsv = tmp_path / f"out_{bad_k}.tsv"
+        st = fc.fast_search(q_faa, idx_d, out_tsv=out_tsv, mode="blastp", top_k=bad_k, max_target_seqs=0, quiet=True)
+        assert st["n_hits"] == 0
+        assert out_tsv.read_text() == ""
+
+
+def test_v0150_compact_address_regimes_spill_and_direct_c_guards():
+    """v0.15.0: Exercise direct C++ top_k<=0/Nq<=0 guards, invalid AAs {20,21,22,255}, all 3 HB regimes (18/19/21), and LIVE use_spill==true at HB=19 and HB=21."""
+    import numpy as np
+    from parallax import fast_cpu as fc
+
+    lib = fc._load_seqcpu_lib()
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 5
+    ptr = fc._ptr
+
+    t_aa = np.array([7, 9, 10, 17, 4, 18, 19, 8, 14, 2, 3, 11, 13, 15, 16, 0, 5, 12, 1, 6], dtype=np.uint8)
+    t_off = np.array([0, len(t_aa)], dtype=np.int64)
+    q_off = np.array([0, len(t_aa)], dtype=np.int64)
+    out_t = np.zeros(4, dtype=np.int32)
+    out_s = np.zeros(4, dtype=np.int16)
+    out_qp = np.zeros(4, dtype=np.int32)
+    out_tp = np.zeros(4, dtype=np.int32)
+    out_c = np.array([99], dtype=np.int32)
+
+    # A) Direct C++ ABI guards (bypasses Python clamping): top_k in (0, -1), Nq == 0, Nt == 0!
+    for bad_k in (0, -1):
+        out_c[0] = 99
+        lib.fast_cpu_prefilter_r11_w7(1, ptr(q_off), ptr(t_aa), 1, 1, ptr(t_off), ptr(t_aa), 6, 20, 16, bad_k, 48, ptr(out_t), ptr(out_s), ptr(out_qp), ptr(out_tp), ptr(out_c))
+        assert out_c[0] == 0
+    lib.fast_cpu_prefilter_r11_w7(0, ptr(q_off), ptr(t_aa), 1, 1, ptr(t_off), ptr(t_aa), 6, 20, 16, 4, 48, ptr(out_t), ptr(out_s), ptr(out_qp), ptr(out_tp), ptr(out_c))
+    out_c[0] = 99
+    lib.fast_cpu_prefilter_r11_w7(1, ptr(q_off), ptr(t_aa), 1, 0, ptr(t_off), ptr(t_aa), 6, 20, 16, 4, 48, ptr(out_t), ptr(out_s), ptr(out_qp), ptr(out_tp), ptr(out_c))
+    assert out_c[0] == 0
+
+    # B) HB=18 (<250k AA) + invalid AAs {20, 21, 22, 255} skipped cleanly with valid hit preserved!
+    q_inv = np.concatenate([np.array([20, 21, 22, 255, 255, 20, 21], dtype=np.uint8), t_aa, np.array([255, 20, 22], dtype=np.uint8)])
+    qo_inv = np.array([0, len(q_inv)], dtype=np.int64)
+    lib.fast_cpu_prefilter_r11_w7(1, ptr(qo_inv), ptr(q_inv), 1, 1, ptr(t_off), ptr(t_aa), 6, 20, 16, 4, 48, ptr(out_t), ptr(out_s), ptr(out_qp), ptr(out_tp), ptr(out_c))
+    assert out_c[0] == 1 and out_t[0] == 0 and out_s[0] >= 50
+
+    # C) LIVE use_spill == true at BOTH HB=19 (250k <= tot < 800k, address_bits=37) AND HB=21 (tot >= 800k, address_bits=39):
+    #    - HB=19: 2^18 short 1-AA rows (row_bits=19) + 1 long row of 2^18+64 AAs (pos_bits=19) -> tot=524,352, 19+19=38 > 37!
+    #    - HB=21: 2^19 short 1-AA rows (row_bits=20) + 1 long row of 2^19+64 AAs (pos_bits=20) -> tot=1,048,640, 20+20=40 > 39!
+    for n_short, long_len, plant_pos in (
+        (1 << 18, (1 << 18) + 64, (1 << 18) + 16),
+        (1 << 19, (1 << 19) + 64, (1 << 19) + 16),
+    ):
+        q_big = np.full(n_short + long_len, 21, dtype=np.uint8)
+        q_big[n_short + plant_pos : n_short + plant_pos + len(t_aa)] = t_aa
+        qo_big = np.empty(n_short + 2, dtype=np.int64)
+        qo_big[: n_short + 1] = np.arange(n_short + 1, dtype=np.int64)
+        qo_big[n_short + 1] = n_short + long_len
+        Nq_sp = n_short + 1
+        ot_sp = np.empty(Nq_sp, dtype=np.int32)
+        os_sp = np.empty(Nq_sp, dtype=np.int16)
+        oqp_sp = np.empty(Nq_sp, dtype=np.int32)
+        otp_sp = np.empty(Nq_sp, dtype=np.int32)
+        oc_sp = np.empty(Nq_sp, dtype=np.int32)
+        lib.fast_cpu_prefilter_r11_w7(Nq_sp, ptr(qo_big), ptr(q_big), 1, 1, ptr(t_off), ptr(t_aa), 1, 20, 16, 1, 48, ptr(ot_sp), ptr(os_sp), ptr(oqp_sp), ptr(otp_sp), ptr(oc_sp))
+        assert oc_sp[n_short] == 1 and ot_sp[n_short] == 0 and oqp_sp[n_short] == plant_pos and os_sp[n_short] >= 50
+
+
+def test_v0150_dtab_shrink_back_after_high_cardinality_target():
+    """v0.15.0: Verify monotonic dead-entry eviction preserves live 2-hit entries across rehash (catches evict-all mutant) and bounds subprocess VmHWM on poly-G targets (fails on pre-fix 7aff9893)."""
+    import os
+    import subprocess
+    import sys
+    import numpy as np
+    from parallax import fast_cpu as fc
+
+    lib = fc._load_seqcpu_lib()
+    ptr = fc._ptr
+
+    # Part A: Live monotonic eviction + live 2-hit entry survival across rehash (catches "evict everything" mutant!).
+    # Shape 0 offsets: {0,1,2,4,6,8,10} (span 11).
+    # w_q=[V,V,V,*,I,*,I,*,L,*,L] vs w_t=[V,V,V,*,L,*,L,*,I,*,I] -> B62=4*3+2*4 = 20 (strictly S7_WEAK=18 <= 20 < S7_SINGLE=26!).
+    # Every non-offset position in w_q/w_t is 'X' (21) so ONLY j=60 and j=82 form a valid 7-mer for q_live (no single-hit seed exists!).
+    # Between j=60 (1st weak hit for q_live) and j=82 (2nd weak hit on same diagonal, 82-60=22 <= 48),
+    # 900 fillers at j=0 (dead once cur_j >= 49) + 220 fillers at j=71 force dused >= 1024 -> REHASH!
+    # Dead j=0 fillers are swept; live q_live (j=60) MUST survive so j=82 triggers 2-hit extension!
+    w_q = np.array([17, 17, 17, 21, 7, 21, 7, 21, 9, 21, 9], dtype=np.uint8)
+    w_t = np.array([17, 17, 17, 21, 9, 21, 9, 21, 7, 21, 7], dtype=np.uint8)
+    f1_aa = np.array([5] * 11, dtype=np.uint8)   # G's at j=0
+    f2_aa = np.array([12] * 11, dtype=np.uint8)  # P's at j=71
+    # Tail after j=93 gives high ungapped extension score (>= 50) without creating any valid 7-mer (alternating W=18 & X=21)!
+    tail_wx = np.array([18, 21] * 8, dtype=np.uint8)
+
+    t_ev = np.full(140, 21, dtype=np.uint8)
+    t_ev[0:11] = f1_aa
+    t_ev[60:71] = w_t
+    t_ev[71:82] = f2_aa
+    t_ev[82:93] = w_t
+    t_ev[93:109] = tail_wx
+    # q_live has X's across [11:22] (does NOT match f2_aa!) so ONLY j=60 & j=82 hit (both s7=20 < 26!), and extends across tail_wx!
+    q_live = np.concatenate([w_q, np.full(11, 21, dtype=np.uint8), w_q, tail_wx])
+
+    q_parts_a = [f1_aa for _ in range(900)] + [f2_aa for _ in range(220)] + [q_live]
+    qa_flat = np.concatenate(q_parts_a)
+    qa_off = np.zeros(len(q_parts_a) + 1, dtype=np.int64)
+    np.cumsum([len(p) for p in q_parts_a], out=qa_off[1:])
+    ta_off = np.array([0, len(t_ev)], dtype=np.int64)
+    Nqa = len(q_parts_a)
+    ota = np.empty(Nqa, dtype=np.int32); osa = np.empty(Nqa, dtype=np.int16)
+    oqpa = np.empty(Nqa, dtype=np.int32); otpa = np.empty(Nqa, dtype=np.int32); oca = np.empty(Nqa, dtype=np.int32)
+    lib.fast_cpu_prefilter_r11_w7(Nqa, ptr(qa_off), ptr(qa_flat), 1, 1, ptr(ta_off), ptr(t_ev), 1, 28, 16, 1, 48, ptr(ota), ptr(osa), ptr(oqpa), ptr(otpa), ptr(oca))
+    assert oca[Nqa - 1] == 1 and ota[Nqa - 1] == 0 and osa[Nqa - 1] >= 50, "Live 2-hit entry did not survive dead-entry eviction rehash!"
+
+    # Part B: High-cardinality poly-G peak VmHWM bound in a fresh subprocess (measures peak inside C++ call before local twork frees!).
+    # Pre-fix 7aff9893 grows > 75 MB VmHWM delta across 4 threads on 1,200 x 40-G queries vs 16 x 400-G targets;
+    # monotonic dead-entry eviction + post-target shrink-back keeps VmHWM growth < 30 MB!
+    if Path("/proc/self/status").is_file():
+        lib_so = str(Path(lib._name))
+        src_dir = str(Path(fc.__file__).resolve().parents[1])
+        sub_code = f"""
+import ctypes, sys
+from pathlib import Path
+import numpy as np
+sys.path.insert(0, {src_dir!r})
+from parallax import fast_cpu as fc
+def _hwm():
+    for ln in Path('/proc/self/status').read_text().splitlines():
+        if ln.startswith('VmHWM:'): return float(ln.split()[1]) / 1024.0
+    return 0.0
+lib = ctypes.CDLL({lib_so!r})
+_P, _I, _L = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+lib.fast_cpu_prefilter_r11_w7.argtypes = [_L,_P,_P,_I,_L,_P,_P,_I,_I,_I,_I,_I,_P,_P,_P,_P,_P]
+lib.fast_cpu_prefilter_r11_w7.restype = None
+ptr = fc._ptr
+n_pg = 1200
+g_seq = np.full(40, 5, dtype=np.uint8)
+norm = np.array([7,9,10,17,4,18,19,8,14,2,3,11,13,15,16,0,5,12,1,6], dtype=np.uint8)
+q_aa = np.concatenate([np.tile(g_seq, n_pg), norm])
+q_off = np.empty(n_pg + 2, dtype=np.int64)
+q_off[:n_pg + 1] = np.arange(n_pg + 1, dtype=np.int64) * 40
+q_off[n_pg + 1] = n_pg * 40 + len(norm)
+t_parts = [np.full(400, 5, dtype=np.uint8) for _ in range(16)] + [norm]
+t_aa = np.concatenate(t_parts)
+t_off = np.zeros(len(t_parts) + 1, dtype=np.int64)
+np.cumsum([len(p) for p in t_parts], out=t_off[1:])
+Nq = n_pg + 1
+ot = np.empty(Nq * 2, dtype=np.int32); os_ = np.empty(Nq * 2, dtype=np.int16)
+oqp = np.empty(Nq * 2, dtype=np.int32); otp = np.empty(Nq * 2, dtype=np.int32); oc = np.empty(Nq, dtype=np.int32)
+h0 = _hwm()
+lib.fast_cpu_prefilter_r11_w7(Nq, ptr(q_off), ptr(q_aa), 1, len(t_parts), ptr(t_off), ptr(t_aa), 1, 20, 16, 2, 48, ptr(ot), ptr(os_), ptr(oqp), ptr(otp), ptr(oc))
+h1 = _hwm()
+assert oc[0] == 2 and os_[0] >= 50
+assert oc[n_pg] == 1 and ot[n_pg * 2] == 16 and os_[n_pg * 2] >= 50
+print(f"HWM_DELTA={{h1 - h0:.1f}}")
+"""
+        env_sub = dict(os.environ, OMP_NUM_THREADS="4", MALLOC_ARENA_MAX="4")
+        r = subprocess.run([sys.executable, "-c", sub_code], env=env_sub, capture_output=True, text=True, check=True)
+        delta_mb = float([l.split("=")[1] for l in r.stdout.splitlines() if l.startswith("HWM_DELTA=")][-1])
+        assert delta_mb < 35.0, f"Poly-G peak VmHWM grew by {delta_mb:.1f} MB (expected < 35 MB with eviction+shrink)!"

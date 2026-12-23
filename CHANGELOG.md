@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.15.0] - 2026-12-22
+
+### Added
+- **6-Shape R11 Two-Hit Diagonal Prefilter with Compact-Address Inline Packing (`libparallax_seqcpu` ABI v5):** Replaces single-hit 4-shape seeding with 6 orthogonal weight-7 R11 spaced shapes using an auto-growing open-addressed diagonal table (`diag_win = 48`, `S7_WEAK = 18`, `S7_SINGLE = 26`, no live entry is ever evicted; same-shape overlapping hits within 48 AA trigger extension) and near-lossless same-diagonal deduplication (`j <= end_tp`) with exact monotonic dead-entry eviction before rehashing and post-target oversized-table shrink-back (bounding peak RAM on untrimmed 5–20% poly-G batches to 4.1–4.6 GB with `MALLOC_ARENA_MAX=4`, 100% byte-exact). Within each R11 bucket, 14-bit within-class amino-acid ordinals free 36–39 bits in the same 8-byte comparison word to pack `(row, offset)` inline with an exact high-word spill fallback (`(Nf, max_flen)` bounded so 33,333 × 150 bp batches stay zero-spill in seed lookup) and 16-byte partition buffers (`RawQSeed`).
+- **Community PR #21 Integration (`#21`):** Preserves exact Layer-3 reverse-alignment branch-and-bound (`fast_cpu_sw_b62_batch_stop` with dynamic scheduling), post-Layer-3 deduplication, `E = 0.0` underflow parity (`_clamped_exp_ev`), terminal 3' ungapped bounds, and atomic `download_db(..., force=True)` rollback, plus hoisted per-thread Layer-3 striped SW buffers.
+- **Self-Consistent Refitted `--fast` Calibration (`alp_fast_b62.json`):** Refitted via conditional Gumbel MLE (`blastp`: `lam0 = 0.707`, `K0 = 1.105325e-6`; `blastx`: `lam0 = 0.788`, `K0 = 2.367439e-6`).
+- **Regression Tests & CI:** Added `test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance`, `test_v0150_prefilter_nonpositive_top_k_and_empty_guards`, `test_v0150_compact_address_regimes_spill_and_direct_c_guards`, and `test_v0150_dtab_shrink_back_after_high_cardinality_target` alongside PR #21's 5 regression tests, and updated `.github/workflows/publish.yml` to assert `parallax_seqcpu_abi_version() == 5`.
+
+### Benchmarks (Matched 32-Thread x86-64 AVX2 CPU, 558k Swiss-Prot, `-e 1e-3 -k 500`, `MALLOC_ARENA_MAX=4`, Zero GPU)
+- **Mean 4-task wall / RAM / discovery:** 7.17 s / 591.7 MB (`MALLOC_ARENA_MAX=4`) / 0.5273 vs. matched v0.14.0 8.66 s / 619.5 MB / 0.5222 (-17.2% wall, -4.5% RAM at `-e 1e-3 -k 500` with `MALLOC_ARENA_MAX=4`; default glibc *Sulfolobus* RAM 932.5 -> 1,023.5 MB; default `-e 10` mean RAM ~+12%; +0.51 pp discovery). Beats DIAMOND 2.2.9 `--sensitive` (14.47 s), MMseqs2 `-s 7.5` (15.28 s), and DIAMOND `--sensitive -F 15` (16.88 s) on every individual task including *Sulfolobus* (13.39 vs. 17.16 / 20.64 / 19.64 s). Disjoint `lowcomp` drops 1.55 -> 0.95 s (-38.4%) and `struct_558k` drops 7.03 -> 5.51 s (-21.6%, RAM 609 -> 565 MB).
+- **Remote domains & viral fossils (`--fast`):** CATH40 `blastp` 0.1536 (+0.81 pp, 0/0 decoys), `blastx` 0.1522 (+0.82 pp, 3/1 decoys vs. 1/0), 300 bp 0.1115 (+0.69 pp, 2/0 vs. 0/0), 150 bp 0.0588 (+0.51 pp, 1/0 vs. 0/0), `fs5` 0.0551 (-0.08 pp, 0/0), SCOPe40 2.08 0.1329 (+0.87 pp, 0/0 decoys), Dev EVEs 0.9550 AUPRC / 0.9467 recall in 7.44 s (0.00 FP/Mb), Blind-2 EVEs 0.9311 AUPRC (+3.32 pp, 0.00 FP/Mb) in 2.15 s (0.760 recall [19/25] vs. 0.800 [20/25]).
+- **Like-for-like null calibration & invariance:** 0 FPs at E ≤ 1e-3 and E ≤ 1e-5 across all 4 structureless scales (5k / 15k / 558k / 1.1M 2-block), `tblastn`/`tblastx` (0/0/0), and `fwd_bp`/`fwd_bx` (184/0/0 [0.97×] and 193/0/0 [1.01×]); `RS_bp` 94/0/0 (0.99×), `RS_bx` 106/2/0 (1.11×), `dinuc_cath` 79/0/0, `hg38` intergenic vs. 5k CATH40 58/12/9 (vs. 48/12/9), 51–150 nt short reads 0 at E ≤ 1e-5 (75 nt: 3,366/12/0 at 0.1/1e-3/1e-5, 1.77× at E ≤ 0.1), and 0-diff shuffle/revcomp/scalar invariance.
+- **Default ProstT5 mode:** Zero code or output change (0-byte SHA-256 drift vs. v0.12.0–v0.14.0).
+
 ## [0.14.0] - 2026-12-22
 
 ### Fast CPU Engine Speed & Memory Overhaul (100% Byte-Exact Output Parity with v0.13.0)
